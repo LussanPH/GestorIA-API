@@ -2,6 +2,8 @@
 from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
+from food_register.tests.test_categorias import CATEGORIAS
+
 URL = "/api/categorias/"
 
 
@@ -12,33 +14,13 @@ class CategoriasViewTests(APITestCase):
         )
         self.client.force_authenticate(self.user)
 
-    def test_lista_as_16_categorias(self):
+    def test_lista_as_17_categorias(self):
         resposta = self.client.get(URL)
         self.assertEqual(resposta.status_code, 200)
         dados = resposta.json()
-        self.assertEqual(len(dados), 16)
-        self.assertEqual(
-            {item["grupo_canonico"] for item in dados},
-            {
-                "Cereais e derivados",
-                "Leguminosas e derivados",
-                "Vegetais e derivados",
-                "Frutas e derivados",
-                "Leite e derivados",
-                "Carnes e derivados",
-                "Ovos e derivados",
-                "Pescados e Frutos do mar",
-                "Gordura e óleos",
-                "Sementes e Oleaginosas",
-                "Açúcares e doces",
-                "Bebidas",
-                "Alimentos industrializados",
-                "Fast food",
-                "Alimentos para fins especiais",
-                "Miscelâneas",
-            },
-        )
-        self.assertEqual(set(dados[0]), {"id", "categoria", "grupo_canonico"})
+        self.assertEqual(len(dados), 17)
+        self.assertEqual({item["categoria"] for item in dados}, set(CATEGORIAS))
+        self.assertEqual(set(dados[0]), {"id", "categoria"})
 
     def test_exige_autenticacao(self):
         self.client.force_authenticate(None)

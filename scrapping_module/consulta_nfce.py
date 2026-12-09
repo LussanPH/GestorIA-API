@@ -400,7 +400,10 @@ def parse_danfe_html(html: str) -> dict:
         "metodo_pag": (principal["forma"] if principal else "")[:MAX_PAGAMENTO],
         "itens": itens,
         # Extras
-        "valor_total": str(_q2(soma_itens)),  # = soma dos itens, como o NotaSerializer exige
+        # Total líquido, como o NotaSerializer exige: soma dos itens − desconto.
+        "valor_total": str(_q2(max(soma_itens - descontos, Decimal("0")))),
+        "valor_bruto": str(_q2(soma_itens)),  # soma dos itens, antes do desconto
+        "desconto": str(_q2(descontos)),  # nome usado pelo backend e pelo front
         "descontos": str(_q2(descontos)),
         "valor_a_pagar": str(_q2(valor_a_pagar)),
         "pagamentos": pagamentos,

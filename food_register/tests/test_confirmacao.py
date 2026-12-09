@@ -1,11 +1,12 @@
 """Testes do POST /api/notas/confirmar/.
 
-Regra: o total é validado com todos os itens, mas apenas itens
-``alimenticio=True`` são gravados.
+Todos os itens da nota são gravados (o app cobre qualquer tipo de produto);
+cada item precisa de nome e categoria.
 """
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.db.models import ProtectedError
 from rest_framework.test import APITestCase
 
 from food_register.models import Categorias, NotasFiscais, ProdutosNotasFiscais
@@ -19,19 +20,16 @@ class ConfirmarNotaViewTests(APITestCase):
             "nota@exemplo.com", "senha123", nome_completo="Teste Nota"
         )
         self.client.force_authenticate(self.user)
-        self.cereais = Categorias.objects.get(
-            grupo_canonico="Cereais e derivados"
-        )
-        self.leguminosas = Categorias.objects.get(
-            grupo_canonico="Leguminosas e derivados"
-        )
+        self.alimentos = Categorias.objects.get(categoria="Alimentos")
+        self.limpeza = Categorias.objects.get(categoria="Limpeza doméstica")
 
     def payload(self):
         return {
             "nota": {
                 "chave_acesso": "1",
                 "data_compra": "2026-11-03",
-                "valor_total": "30.00",
+                "valor_total": "27.50",  # líquido: 30,00 dos itens − 2,50 de desconto
+                "desconto": "2.50",
                 "cnpj": "",
                 "nome_estabelecimento": "Mercado Teste",
                 "metodo_pag": "pix",
@@ -42,66 +40,109 @@ class ConfirmarNotaViewTests(APITestCase):
                     "descricao": "ARROZ INTEGRAL 1KG",
                     "nome": "Arroz integral",
                     "marca": "",
-                    "alimenticio": True,
                     "un": "1.000",
                     "valor_unitario": "10.00",
                     "valor_total": "10.00",
-                    "categoria_id": self.cereais.id,
+                    "categoria_id": self.alimentos.id,
                 },
                 {
                     "n_item": 2,
                     "descricao": "FEIJAO CARIOCA 1KG",
                     "nome": "Feijão carioca",
                     "marca": None,
-                    "alimenticio": True,
                     "un": "1.000",
                     "valor_unitario": "15.00",
                     "valor_total": "15.00",
-                    "categoria_id": self.leguminosas.id,
+                    "categoria_id": self.alimentos.id,
                 },
                 {
                     "n_item": 3,
                     "descricao": "DETERGENTE 500ML",
-                    "nome": None,
-                    "marca": None,
-                    "alimenticio": False,
+                    "nome": "Detergente líquido",
+                    "marca": "Ypê",
                     "un": "1.000",
                     "valor_unitario": "5.00",
                     "valor_total": "5.00",
-                    "categoria_id": None,
+                    "categoria_id": self.limpeza.id,
                 },
             ],
         }
 
-    def test_grava_nota_e_somente_alimentos(self):
+    def test_grava_nota_e_todos_os_produtos(self):
         resposta = self.client.post(URL, self.payload(), format="json")
 
         self.assertEqual(resposta.status_code, 201)
         corpo = resposta.json()
         self.assertEqual(corpo["nota"]["chave_acesso"], "1")
-        self.assertEqual(corpo["nota"]["valor_total"], "30.00")
-        self.assertEqual(len(corpo["produtos"]), 2)
+        self.assertEqual(corpo["nota"]["valor_total"], "27.50")
+        self.assertEqual(corpo["nota"]["desconto"], "2.50")
+        self.assertEqual(len(corpo["produtos"]), 3)
         self.assertEqual(
             {produto["categoria"] for produto in corpo["produtos"]},
-            {"Cereais e derivados", "Leguminosas e derivados"},
+            {"Alimentos", "Limpeza doméstica"},
         )
         self.assertEqual(
             {produto["marca"] for produto in corpo["produtos"]},
-            {"nao_identificada"},
+            {"nao_identificada", "Ypê"},
         )
 
         nota = NotasFiscais.objects.get(chave_acesso="1")
         self.assertEqual(nota.fk_usuario, self.user)
-        self.assertEqual(nota.valor_total, Decimal("30.00"))
-        self.assertEqual(ProdutosNotasFiscais.objects.count(), 2)
-        self.assertFalse(
-            ProdutosNotasFiscais.objects.filter(nome__icontains="Detergente").exists()
-        )
-        # O total persistido é só dos alimentos; o total da nota é o do cupom.
+        self.assertEqual(nota.valor_total, Decimal("27.50"))
+        self.assertEqual(nota.desconto, Decimal("2.50"))
+        self.assertEqual(ProdutosNotasFiscais.objects.count(), 3)
         self.assertEqual(
             sum(p.valor_total for p in ProdutosNotasFiscais.objects.all()),
-            Decimal("25.00"),
+            Decimal("30.00"),
         )
+
+    def test_guarda_a_descricao_bruta_da_nota(self):
+        self.client.post(URL, self.payload(), format="json")
+        self.assertEqual(
+            set(ProdutosNotasFiscais.objects.values_list("descricao", flat=True)),
+            {"ARROZ INTEGRAL 1KG", "FEIJAO CARIOCA 1KG", "DETERGENTE 500ML"},
+        )
+
+    def test_total_da_nota_e_liquido(self):
+        self.client.post(URL, self.payload(), format="json")
+        nota = NotasFiscais.objects.get()
+        soma = sum(p.valor_total for p in ProdutosNotasFiscais.objects.all())
+        self.assertEqual(soma, Decimal("30.00"))  # bruto = soma dos itens
+        self.assertEqual(nota.valor_total, soma - nota.desconto)
+
+    def test_desconto_e_opcional(self):
+        dados = self.payload()
+        del dados["nota"]["desconto"]
+        dados["nota"]["valor_total"] = "30.00"  # sem desconto, líquido = bruto
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 201)
+        self.assertEqual(NotasFiscais.objects.get().desconto, Decimal("0"))
+
+    def test_total_bruto_com_desconto_retorna_400(self):
+        # O total enviado precisa já ter o desconto aplicado.
+        dados = self.payload()
+        dados["nota"]["valor_total"] = "30.00"  # bruto, com desconto de 2,50
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("valor_total", resposta.json()["nota"])
+        self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_desconto_maior_que_a_soma_dos_itens_retorna_400(self):
+        dados = self.payload()
+        dados["nota"]["desconto"] = "31.00"
+        dados["nota"]["valor_total"] = "0.00"
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("desconto", resposta.json()["nota"])
+        self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_desconto_igual_a_soma_dos_itens_zera_o_total(self):
+        dados = self.payload()
+        dados["nota"]["desconto"] = "30.00"
+        dados["nota"]["valor_total"] = "0.00"
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 201)
+        self.assertEqual(NotasFiscais.objects.get().valor_total, Decimal("0"))
 
     def test_chave_duplicada_retorna_409(self):
         self.assertEqual(
@@ -110,7 +151,7 @@ class ConfirmarNotaViewTests(APITestCase):
         resposta = self.client.post(URL, self.payload(), format="json")
         self.assertEqual(resposta.status_code, 409)
         self.assertEqual(NotasFiscais.objects.count(), 1)
-        self.assertEqual(ProdutosNotasFiscais.objects.count(), 2)
+        self.assertEqual(ProdutosNotasFiscais.objects.count(), 3)
 
     def test_total_incoerente_retorna_400(self):
         dados = self.payload()
@@ -119,9 +160,16 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
 
-    def test_item_alimenticio_sem_categoria_retorna_400(self):
+    def test_item_sem_categoria_retorna_400(self):
         dados = self.payload()
-        dados["produtos"][0]["categoria_id"] = None
+        dados["produtos"][2]["categoria_id"] = None
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_item_sem_nome_retorna_400(self):
+        dados = self.payload()
+        dados["produtos"][2]["nome"] = ""
         resposta = self.client.post(URL, dados, format="json")
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
@@ -129,14 +177,6 @@ class ConfirmarNotaViewTests(APITestCase):
     def test_categoria_inexistente_retorna_400(self):
         dados = self.payload()
         dados["produtos"][0]["categoria_id"] = 999999
-        resposta = self.client.post(URL, dados, format="json")
-        self.assertEqual(resposta.status_code, 400)
-        self.assertEqual(NotasFiscais.objects.count(), 0)
-
-    def test_sem_alimentos_retorna_400(self):
-        dados = self.payload()
-        dados["produtos"] = [dados["produtos"][2]]
-        dados["nota"]["valor_total"] = "5.00"
         resposta = self.client.post(URL, dados, format="json")
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
@@ -167,3 +207,8 @@ class ConfirmarNotaViewTests(APITestCase):
         resposta = self.client.post(URL, self.payload(), format="json")
         self.assertIn(resposta.status_code, (401, 403))
         self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_categoria_com_produtos_nao_pode_ser_apagada(self):
+        self.client.post(URL, self.payload(), format="json")
+        with self.assertRaises(ProtectedError):
+            self.alimentos.delete()

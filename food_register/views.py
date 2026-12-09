@@ -37,6 +37,8 @@ class ExtrairProdutosView(APIView):
     400: JSON inválido ou valores incoerentes
     409: chave de acesso já cadastrada
     502: falha na LLM
+    Produtos já cadastrados pelo usuário (mesma descrição) voltam com
+    ``origem="historico"``; os demais passam pela LLM (``origem="llm"``).
     Nada é gravado no banco; a gravação acontece em /notas/confirmar/.
     """
     permission_classes = [IsAuthenticated]
@@ -54,7 +56,7 @@ class ExtrairProdutosView(APIView):
             )
 
         try:
-            produtos = extrair_produtos(nota["itens"])
+            produtos = extrair_produtos(nota["itens"], request.user)
         except ExtracaoError:
             return Response(
                 {"detail": "Não foi possível processar os produtos agora. Tente novamente."},
@@ -70,7 +72,10 @@ class ExtrairProdutosView(APIView):
 
 
 class ClassificarProdutosView(APIView):
-    """POST /api/produtos/classificar/  (produtos já revisados pelo usuário)
+    """POST /api/produtos/classificar/  (DESLIGADO: sem rota em urls.py)
+
+    A classificação agora é feita na própria extração. A view fica no código
+    só para o caso de a SLM local voltar a ser usada.
 
     200: {"produtos": [...], "resumo": {...}}
     400: payload inválido (lista vazia, n_item duplicado, item sem nome)
@@ -109,13 +114,13 @@ class CategoriasView(ListAPIView):
 class ConfirmarNotaView(APIView):
     """POST /api/notas/confirmar/  (nota revisada + categorias escolhidas)
 
-    201: nota e produtos alimentícios gravados
-    400: payload inválido, total incoerente, categoria inexistente ou nenhum
-         item alimentício
+    201: nota e produtos gravados
+    400: payload inválido, total incoerente, item sem nome ou categoria, ou
+         categoria inexistente
     409: chave de acesso já cadastrada
 
-    Somente itens com ``alimenticio=True`` são persistidos. Itens não
-    alimentícios entram na validação do total, mas são ignorados na gravação.
+    Todos os itens da nota são persistidos. ``nota.valor_total`` é líquido:
+    soma dos itens − ``nota.desconto``.
     """
     permission_classes = [IsAuthenticated]
 
@@ -125,7 +130,6 @@ class ConfirmarNotaView(APIView):
 
         nota_dados = entrada.validated_data["nota"]
         produtos = entrada.validated_data["produtos"]
-        alimentos = [p for p in produtos if p["alimenticio"]]
 
         if NotasFiscais.objects.filter(
             chave_acesso=nota_dados["chave_acesso"]
@@ -144,6 +148,7 @@ class ConfirmarNotaView(APIView):
                 ProdutosNotasFiscais.objects.bulk_create([
                     ProdutosNotasFiscais(
                         nota_fk=nota,
+                        descricao=produto["descricao"],
                         un=produto["un"],
                         valor_unitario=produto["valor_unitario"],
                         valor_total=produto["valor_total"],
@@ -151,7 +156,7 @@ class ConfirmarNotaView(APIView):
                         marca=(produto.get("marca") or "nao_identificada"),
                         categoria_fk_id=produto["categoria_id"],
                     )
-                    for produto in alimentos
+                    for produto in produtos
                 ])
         except IntegrityError:
             return Response(
@@ -176,7 +181,9 @@ class ConfirmarNotaView(APIView):
 class NotasListView(ListAPIView):
     """GET /api/notas/ — lista as notas do usuário autenticado.
 
-    Aceita ``?inicio=YYYY-MM-DD`` e ``?fim=YYYY-MM-DD``.
+    Aceita ``?inicio=YYYY-MM-DD`` e ``?fim=YYYY-MM-DD``. ``valor_total`` é o
+    total com o desconto aplicado; ``total_produtos`` é a soma dos produtos
+    (bruto, antes do desconto).
     """
     permission_classes = [IsAuthenticated]
     serializer_class = NotaListaSerializer
@@ -189,7 +196,7 @@ class NotasListView(ListAPIView):
             NotasFiscais.objects.filter(fk_usuario=self.request.user)
             .annotate(
                 qtd_produtos=Count("produtosnotasfiscais"),
-                total_alimentos=Sum(
+                total_produtos=Sum(
                     "produtosnotasfiscais__valor_total"
                 ),
             )
@@ -223,10 +230,19 @@ class NotaDetailView(RetrieveDestroyAPIView):
 
 
 class DashboardView(APIView):
-    """GET /api/dashboard/ — resumo dos gastos com alimentos.
+    """GET /api/dashboard/ — resumo dos gastos.
 
-    Aceita ``?inicio=YYYY-MM-DD`` e ``?fim=YYYY-MM-DD``. Os totais de
-    alimentos usam apenas os produtos persistidos (que já são só alimentos).
+    Aceita ``?inicio=YYYY-MM-DD`` e ``?fim=YYYY-MM-DD``.
+
+    - ``total_produtos``: soma dos produtos persistidos (bruto, antes do desconto).
+    - ``total_descontos``: soma dos descontos dos cupons.
+    - ``total_liquido``: soma do ``valor_total`` das notas (com o desconto
+      aplicado) = ``total_produtos`` − ``total_descontos``. ``total_cupons`` é o
+      mesmo valor.
+    - ``por_categoria``: soma dos produtos (bruto): o desconto é do cupom
+      inteiro e não é rateado entre as categorias.
+    - ``por_mes``: por nota, com o desconto aplicado (``total``), mais ``bruto``
+      e ``desconto``.
     """
     permission_classes = [IsAuthenticated]
 
@@ -243,14 +259,15 @@ class DashboardView(APIView):
             notas = notas.filter(data_compra__lte=fim)
 
         produtos = ProdutosNotasFiscais.objects.filter(nota_fk__in=notas)
-        total_alimentos = (
+        total_produtos = (
             produtos.aggregate(total=Sum("valor_total"))["total"]
             or Decimal("0")
         )
-        total_cupons = (
-            notas.aggregate(total=Sum("valor_total"))["total"]
-            or Decimal("0")
+        totais_notas = notas.aggregate(
+            liquido=Sum("valor_total"), descontos=Sum("desconto")
         )
+        total_liquido = totais_notas["liquido"] or Decimal("0")
+        total_descontos = totais_notas["descontos"] or Decimal("0")
 
         por_categoria = (
             produtos.values(
@@ -263,12 +280,12 @@ class DashboardView(APIView):
             .order_by("-total")
         )
         por_mes = (
-            produtos.annotate(
-                ano=ExtractYear("nota_fk__data_compra"),
-                mes=ExtractMonth("nota_fk__data_compra"),
+            notas.annotate(
+                ano=ExtractYear("data_compra"),
+                mes=ExtractMonth("data_compra"),
             )
             .values("ano", "mes")
-            .annotate(total=Sum("valor_total"))
+            .annotate(total=Sum("valor_total"), desconto=Sum("desconto"))
             .order_by("ano", "mes")
         )
 
@@ -277,8 +294,10 @@ class DashboardView(APIView):
                 "inicio": inicio.isoformat() if inicio else None,
                 "fim": fim.isoformat() if fim else None,
             },
-            "total_alimentos": f"{total_alimentos:.2f}",
-            "total_cupons": f"{total_cupons:.2f}",
+            "total_produtos": f"{total_produtos:.2f}",
+            "total_descontos": f"{total_descontos:.2f}",
+            "total_liquido": f"{total_liquido:.2f}",
+            "total_cupons": f"{total_liquido:.2f}",
             "qtd_notas": notas.count(),
             "qtd_produtos": produtos.count(),
             "por_categoria": [
@@ -294,6 +313,8 @@ class DashboardView(APIView):
                 {
                     "mes": f"{item['ano']:04d}-{item['mes']:02d}",
                     "total": f"{item['total']:.2f}",
+                    "desconto": f"{item['desconto']:.2f}",
+                    "bruto": f"{item['total'] + item['desconto']:.2f}",
                 }
                 for item in por_mes
             ],

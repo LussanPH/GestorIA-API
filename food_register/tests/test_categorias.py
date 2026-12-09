@@ -1,48 +1,39 @@
-"""Testes da taxonomia de categorias e do seed dos 16 grupos."""
+"""Testes das categorias genéricas semeadas pela migration 0010."""
 from django.db import IntegrityError, transaction
 from django.test import TestCase
 
 from food_register.models import Categorias
 
-GRUPOS = (
-    "Cereais e derivados",
-    "Leguminosas e derivados",
-    "Vegetais e derivados",
-    "Frutas e derivados",
-    "Leite e derivados",
-    "Carnes e derivados",
-    "Ovos e derivados",
-    "Pescados e Frutos do mar",
-    "Gordura e óleos",
-    "Sementes e Oleaginosas",
-    "Açúcares e doces",
-    "Bebidas",
-    "Alimentos industrializados",
-    "Fast food",
-    "Alimentos para fins especiais",
-    "Miscelâneas",
+CATEGORIAS = (
+    "Alimentos",
+    "Bebidas não alcoólicas",
+    "Bebidas alcoólicas e tabaco",
+    "Restaurante e lanchonete",
+    "Higiene e Cuidados Pessoais",
+    "Saúde e Farmácia",
+    "Limpeza doméstica",
+    "Casa e utilidades",
+    "Eletrônicos e eletrodomésticos",
+    "Vestuário, calçados e acessórios",
+    "Pets",
+    "Lazer, esporte e cultura",
+    "Papelaria e escritório",
+    "Ferramentas e construção",
+    "Automotivo e combustível",
+    "Taxas e serviços",
+    "Outros",
 )
 
 
 class CategoriasSeedTests(TestCase):
-    def test_seed_cria_os_16_grupos(self):
-        self.assertEqual(Categorias.objects.count(), 16)
+    def test_seed_cria_as_17_categorias(self):
+        self.assertEqual(Categorias.objects.count(), 17)
         self.assertEqual(
-            set(Categorias.objects.values_list("grupo_canonico", flat=True)),
-            set(GRUPOS),
+            set(Categorias.objects.values_list("categoria", flat=True)),
+            set(CATEGORIAS),
         )
 
-    def test_grupo_canonico_e_unico(self):
+    def test_categoria_e_unica(self):
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
-                Categorias.objects.create(
-                    categoria="Duplicada",
-                    grupo_canonico="Cereais e derivados",
-                )
-
-    def test_categoria_sem_grupo_canonico_e_permitida(self):
-        Categorias.objects.create(categoria="Categoria manual")
-        Categorias.objects.create(categoria="Outra categoria manual")
-        self.assertEqual(
-            Categorias.objects.filter(grupo_canonico__isnull=True).count(), 2
-        )
+                Categorias.objects.create(categoria="Alimentos")

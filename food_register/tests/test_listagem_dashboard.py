@@ -21,17 +21,16 @@ class ListagemDashboardTests(APITestCase):
         )
         self.client.force_authenticate(self.user)
 
-        self.cereais = Categorias.objects.get(
-            grupo_canonico="Cereais e derivados"
-        )
-        self.leguminosas = Categorias.objects.get(
-            grupo_canonico="Leguminosas e derivados"
-        )
-        self.bebidas = Categorias.objects.get(grupo_canonico="Bebidas")
+        self.alimentos = Categorias.objects.get(categoria="Alimentos")
+        self.limpeza = Categorias.objects.get(categoria="Limpeza doméstica")
+        self.bebidas = Categorias.objects.get(categoria="Bebidas não alcoólicas")
 
-        self.nota1 = self._criar_nota("1", self.user, date(2026, 11, 1), "30.00")
-        self._criar_produto(self.nota1, "Arroz", "10.00", self.cereais)
-        self._criar_produto(self.nota1, "Feijão", "15.00", self.leguminosas)
+        # valor_total é líquido: 25,00 dos produtos − 2,50 de desconto.
+        self.nota1 = self._criar_nota(
+            "1", self.user, date(2026, 11, 1), "22.50", desconto="2.50"
+        )
+        self._criar_produto(self.nota1, "Arroz", "10.00", self.alimentos)
+        self._criar_produto(self.nota1, "Detergente", "15.00", self.limpeza)
 
         self.nota2 = self._criar_nota("2", self.user, date(2026, 10, 15), "8.00")
         self._criar_produto(self.nota2, "Café", "8.00", self.bebidas)
@@ -40,15 +39,16 @@ class ListagemDashboardTests(APITestCase):
             "3", self.outro, date(2026, 11, 2), "99.00"
         )
         self._criar_produto(
-            self.nota_outro, "Picanha", "99.00", self.cereais
+            self.nota_outro, "Picanha", "99.00", self.alimentos
         )
 
-    def _criar_nota(self, chave, usuario, data, total):
+    def _criar_nota(self, chave, usuario, data, total, desconto="0"):
         return NotasFiscais.objects.create(
             chave_acesso=chave,
             fk_usuario=usuario,
             data_compra=data,
             valor_total=Decimal(total),
+            desconto=Decimal(desconto),
             cnpj="",
             nome_estabelecimento="Mercado Teste",
             metodo_pag="pix",
@@ -60,6 +60,7 @@ class ListagemDashboardTests(APITestCase):
             un=Decimal("1.000"),
             valor_unitario=Decimal(total),
             valor_total=Decimal(total),
+            descricao=nome.upper(),
             nome=nome,
             marca="nao_identificada",
             categoria_fk=categoria,
@@ -73,12 +74,13 @@ class ListagemDashboardTests(APITestCase):
         self.assertEqual([nota["chave_acesso"] for nota in dados], ["1", "2"])
 
         nota1 = dados[0]
-        self.assertEqual(nota1["valor_total"], "30.00")
-        self.assertEqual(nota1["total_alimentos"], "25.00")
+        self.assertEqual(nota1["valor_total"], "22.50")  # com o desconto aplicado
+        self.assertEqual(nota1["desconto"], "2.50")
+        self.assertEqual(nota1["total_produtos"], "25.00")  # bruto: soma dos produtos
         self.assertEqual(nota1["qtd_produtos"], 2)
 
         nota2 = dados[1]
-        self.assertEqual(nota2["total_alimentos"], "8.00")
+        self.assertEqual(nota2["total_produtos"], "8.00")
         self.assertEqual(nota2["qtd_produtos"], 1)
 
     def test_lista_filtra_por_periodo(self):
@@ -104,11 +106,16 @@ class ListagemDashboardTests(APITestCase):
         dados = resposta.json()
         self.assertEqual(dados["chave_acesso"], "1")
         self.assertEqual(dados["qtd_produtos"], 2)
-        self.assertEqual(dados["total_alimentos"], "25.00")
+        self.assertEqual(dados["total_produtos"], "25.00")
+        self.assertEqual(dados["desconto"], "2.50")
         self.assertEqual(len(dados["produtos"]), 2)
         self.assertEqual(
             {produto["categoria"] for produto in dados["produtos"]},
-            {"Cereais e derivados", "Leguminosas e derivados"},
+            {"Alimentos", "Limpeza doméstica"},
+        )
+        self.assertEqual(
+            {produto["descricao"] for produto in dados["produtos"]},
+            {"ARROZ", "DETERGENTE"},
         )
 
     def test_detalhe_de_outro_usuario_retorna_404(self):
@@ -160,10 +167,12 @@ class ListagemDashboardTests(APITestCase):
         # Sobra só a nota 2 (Café, R$ 8,00).
         self.assertEqual(dados["qtd_notas"], 1)
         self.assertEqual(dados["qtd_produtos"], 1)
-        self.assertEqual(dados["total_alimentos"], "8.00")
+        self.assertEqual(dados["total_produtos"], "8.00")
+        self.assertEqual(dados["total_descontos"], "0.00")
+        self.assertEqual(dados["total_liquido"], "8.00")
         self.assertEqual(dados["total_cupons"], "8.00")
         self.assertEqual(
-            [c["categoria"] for c in dados["por_categoria"]], ["Bebidas"]
+            [c["categoria"] for c in dados["por_categoria"]], ["Bebidas não alcoólicas"]
         )
 
     def test_dashboard_geral(self):
@@ -171,8 +180,11 @@ class ListagemDashboardTests(APITestCase):
 
         self.assertEqual(resposta.status_code, 200)
         dados = resposta.json()
-        self.assertEqual(dados["total_alimentos"], "33.00")
-        self.assertEqual(dados["total_cupons"], "38.00")
+        # Bruto: 10 + 15 + 8. Líquido: 33,00 − 2,50 de desconto da nota 1.
+        self.assertEqual(dados["total_produtos"], "33.00")
+        self.assertEqual(dados["total_descontos"], "2.50")
+        self.assertEqual(dados["total_liquido"], "30.50")
+        self.assertEqual(dados["total_cupons"], "30.50")
         self.assertEqual(dados["qtd_notas"], 2)
         self.assertEqual(dados["qtd_produtos"], 3)
         self.assertIsNone(dados["periodo"]["inicio"])
@@ -182,19 +194,21 @@ class ListagemDashboardTests(APITestCase):
             item["categoria"]: item["total"]
             for item in dados["por_categoria"]
         }
+        # Por categoria fica bruto: o desconto é do cupom e não é rateado.
         self.assertEqual(
             por_categoria,
             {
-                "Cereais e derivados": "10.00",
-                "Leguminosas e derivados": "15.00",
-                "Bebidas": "8.00",
+                "Alimentos": "10.00",
+                "Limpeza doméstica": "15.00",
+                "Bebidas não alcoólicas": "8.00",
             },
         )
+        # Por mês usa o total das notas, com o desconto aplicado.
         self.assertEqual(
             dados["por_mes"],
             [
-                {"mes": "2026-10", "total": "8.00"},
-                {"mes": "2026-11", "total": "25.00"},
+                {"mes": "2026-10", "total": "8.00", "desconto": "0.00", "bruto": "8.00"},
+                {"mes": "2026-11", "total": "22.50", "desconto": "2.50", "bruto": "25.00"},
             ],
         )
 
@@ -205,13 +219,15 @@ class ListagemDashboardTests(APITestCase):
 
         self.assertEqual(resposta.status_code, 200)
         dados = resposta.json()
-        self.assertEqual(dados["total_alimentos"], "25.00")
-        self.assertEqual(dados["total_cupons"], "30.00")
+        self.assertEqual(dados["total_produtos"], "25.00")
+        self.assertEqual(dados["total_descontos"], "2.50")
+        self.assertEqual(dados["total_liquido"], "22.50")
+        self.assertEqual(dados["total_cupons"], "22.50")
         self.assertEqual(dados["qtd_notas"], 1)
         self.assertEqual(dados["qtd_produtos"], 2)
         self.assertEqual(
             {item["categoria"] for item in dados["por_categoria"]},
-            {"Cereais e derivados", "Leguminosas e derivados"},
+            {"Alimentos", "Limpeza doméstica"},
         )
 
     def test_dashboard_periodo_vazio(self):
@@ -221,7 +237,9 @@ class ListagemDashboardTests(APITestCase):
 
         self.assertEqual(resposta.status_code, 200)
         dados = resposta.json()
-        self.assertEqual(dados["total_alimentos"], "0.00")
+        self.assertEqual(dados["total_produtos"], "0.00")
+        self.assertEqual(dados["total_descontos"], "0.00")
+        self.assertEqual(dados["total_liquido"], "0.00")
         self.assertEqual(dados["total_cupons"], "0.00")
         self.assertEqual(dados["qtd_notas"], 0)
         self.assertEqual(dados["qtd_produtos"], 0)

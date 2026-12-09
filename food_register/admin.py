@@ -26,8 +26,8 @@ class CustomUserAdmin(UserAdmin):
 
 @admin.register(Categorias)
 class CategoriasAdmin(admin.ModelAdmin):
-    list_display = ('id', 'categoria', 'grupo_canonico')
-    search_fields = ('categoria', 'grupo_canonico')
+    list_display = ('id', 'categoria')
+    search_fields = ('categoria',)
     ordering = ('categoria',)
 
 
