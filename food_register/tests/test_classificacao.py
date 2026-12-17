@@ -2,7 +2,6 @@
 
 O classificador é sempre simulado: nenhum teste chama o container real.
 """
-from unittest import skip
 from unittest.mock import patch
 
 import requests
@@ -45,7 +44,6 @@ def criar_usuario(email="clf@exemplo.com", nome="Teste Classificação"):
     )
 
 
-@skip("Classificação via SLM desligada: feita na extração.")
 class ClassificarProdutosViewTests(APITestCase):
     def setUp(self):
         self.user = criar_usuario()
@@ -314,7 +312,6 @@ class ClassificarProdutosViewTests(APITestCase):
         )
 
 
-@skip("Classificação via SLM desligada: feita na extração.")
 class ClassificacaoServiceTests(TestCase):
     def setUp(self):
         self.cereais = Categorias.objects.get(

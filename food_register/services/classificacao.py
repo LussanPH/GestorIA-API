@@ -3,11 +3,7 @@
 O container ``classificador-alimentos`` serve o Qwen3-0.6B fine-tunado em
 ``OLLAMA_URL`` (padrão ``http://127.0.0.1:11434``). O modelo devolve texto puro
 com um dos 16 grupos; o mapeamento para ``Categorias`` é feito por
-``Categorias.categoria``.
-
-DESLIGADO: nenhuma rota usa este módulo. A classificação agora é feita pela
-LLM na própria extração (``services/extracao.py``). Fica no repositório só para
-o caso de a SLM local voltar; ele exige categorias com os nomes dos 16 grupos.
+``Categorias.grupo_canonico``.
 """
 from __future__ import annotations
 
@@ -57,9 +53,11 @@ def _normalizar(texto: str | None) -> str:
 
 def _mapa_grupos() -> dict[str, Categorias]:
     """Mapeia o grupo normalizado para a linha de ``Categorias``."""
+    categorias = Categorias.objects.exclude(grupo_canonico__isnull=True)
     return {
-        _normalizar(categoria.categoria): categoria
-        for categoria in Categorias.objects.all()
+        _normalizar(categoria.grupo_canonico): categoria
+        for categoria in categorias
+        if categoria.grupo_canonico
     }
 
 
@@ -157,7 +155,11 @@ def classificar_alimento(
     ]
     categoria = _resolver_grupo(_post_chat(mensagens, timeout), mapa)
     if categoria is None:
-        grupos = [categoria.categoria for categoria in mapa.values()]
+        grupos = [
+            categoria.grupo_canonico
+            for categoria in mapa.values()
+            if categoria.grupo_canonico
+        ]
         mensagens[0] = {
             "role": "system",
             "content": system_prompt_classificacao_fallback(grupos),
@@ -165,7 +167,7 @@ def classificar_alimento(
         categoria = _resolver_grupo(_post_chat(mensagens, timeout), mapa)
     if categoria is None:
         raise RespostaInvalida("Saída fora dos grupos válidos.")
-    return categoria.categoria
+    return categoria.grupo_canonico
 
 
 def classificar_produtos(produtos: Sequence[dict]) -> dict:

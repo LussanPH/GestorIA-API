@@ -5,8 +5,7 @@ from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 
-from food_register.models import NotasFiscais, ProdutosNotasFiscais
-from food_register.tests.test_categorias import subcategoria
+from food_register.models import Categorias, NotasFiscais, ProdutosNotasFiscais
 
 
 class TiposDosCamposTests(TestCase):
@@ -18,10 +17,10 @@ class TiposDosCamposTests(TestCase):
         )
 
     def test_valores_sao_exatos(self):
-        sub = subcategoria("Alimentos e bebidas", "Laticínios")
+        cat = Categorias.objects.create(categoria="Laticínios")
         p = ProdutosNotasFiscais.objects.create(
             nota_fk=self.nota, un=Decimal("0.1"), valor_unitario=Decimal("0.10"),
-            valor_total=Decimal("0.20"), nome="Teste", subcategoria_fk=sub,
+            valor_total=Decimal("0.20"), nome="Teste", categoria_fk=cat,
         )
         p.refresh_from_db()
         self.assertEqual(p.valor_unitario + p.valor_total, Decimal("0.30"))  # com float: 0.30000000000000004
@@ -36,7 +35,7 @@ class TiposDosCamposTests(TestCase):
         self.assertTrue(NotasFiscais.objects.filter(pk="3" * 44).exists())
 
     def test_marca_pode_ficar_vazia(self):
-        sub = subcategoria("Alimentos e bebidas", "Hortifruti")
+        cat = Categorias.objects.create(categoria="Hortifruti")
         p = ProdutosNotasFiscais(nota_fk=self.nota, un=2, valor_unitario="8.90",
-                                 valor_total="17.80", nome="Pimentão verde", subcategoria_fk=sub)
+                                 valor_total="17.80", nome="Pimentão verde", categoria_fk=cat)
         p.full_clean()  # com blank=False em marca, isto levantaria ValidationError

@@ -1,14 +1,14 @@
 # GestorIA
 
-Você é um assistente para ajudar na construção do GestorIA, um aplicativo de gestão de gastos com compras de qualquer tipo de produto (mercado, farmácia, lojas etc.).
+Você é um assistente para ajudar na construção do GestorIA, um aplicativo de gestão de gastos com alimentos.
 O repositório se chama `geladeira_virtual` (nome antigo); o produto se chama GestorIA.
 
 ## Funcionalidades (visão do produto)
-1. **Leitura de QR Code da NFC-e**: o usuário cadastra uma compra lendo o QR Code da nota fiscal. O backend faz scraping da nota fiscal eletrônica (incluindo o desconto do cupom).
-2. **Extração e classificação**: para cada item, uma LLM devolve nome por extenso, marca, categoria e subcategoria (um par pré-cadastrado em `Categorias`/`Subcategorias`, listado no prompt). Produtos que o usuário já comprou antes (mesma descrição) são reaproveitados do histórico, sem chamar a LLM.
+1. **Leitura de QR Code da NFC-e**: o usuário cadastra uma compra de supermercado lendo o QR Code da nota fiscal. O backend faz scraping da nota fiscal eletrônica e uma LLM devolve o texto limpo de cada produto (nome por extenso, marca).
+2. **Classificação dos alimentos**: depois que o usuário valida e confirma os itens capturados, outra LLM classifica cada produto em uma das categorias pré-cadastradas (`Categorias`).
 3. **Dashboard de gastos**: o usuário analisa os gastos num período escolhido por ele (total, por categoria, etc.).
 
-Fluxo: QR Code → scraping da NFC-e → histórico do usuário ou LLM de extração (nome, marca, categoria, subcategoria) → revisão do usuário → persistência → dashboard.
+Fluxo: QR Code → scraping da NFC-e → LLM de extração → revisão do usuário → LLM de classificação → persistência → dashboard.
 
 ## Stack
 - Python 3.13, gerenciado com **uv** (`pyproject.toml` + `uv.lock`)
@@ -31,12 +31,12 @@ uv run python manage.py test
 ## Estrutura
 - `geladeira_virtual/`: projeto Django (settings, urls raiz)
 - `food_register/`: app principal
-  - `models.py`: `Usuarios` (login por e-mail, `username = None`, exige `nome_completo`), `NotasFiscais` (PK = `chave_acesso` de 44 dígitos; `cnpj` + `nome_estabelecimento` do mercado; `desconto` do cupom; `valor_total` é líquido, soma dos itens − desconto), `Categorias` (`categoria` única), `Subcategorias` (`subcategoria` + `categoria_fk` com `PROTECT`, `related_name="subcategorias"`; nome único dentro da categoria), `ProdutosNotasFiscais` (`descricao` = texto bruto da nota, chave do cache do histórico; `subcategoria_fk` com `PROTECT`; a categoria do produto é `subcategoria_fk.categoria_fk`, sem campo próprio)
-  - `serializers.py`: `CustomUserCreateSerializer` (djoser) + serializers da nota (`NotaBaseSerializer`, `NotaSerializer`, `ItemNotaSerializer`, `ProdutoExtraidoSerializer`), da classificação via SLM, hoje desligada (`ProdutoClassificarSerializer`, `ClassificarRequestSerializer`, `ProdutoClassificadoSerializer`), da confirmação (`SubcategoriaSerializer`, `CategoriaSerializer`, `ProdutoConfirmacaoSerializer`, `ConfirmarNotaSerializer`, `ProdutoSalvoSerializer`) e da listagem (`PeriodoQuerySerializer`, `NotaListaSerializer`, `NotaDetalheSerializer`, `ItemPeriodoSerializer`)
-  - `views.py`: `ExtrairProdutosView`, `ClassificarProdutosView` (sem rota), `CategoriasView`, `ConfirmarNotaView`, `NotasListView`, `NotaDetailView`, `ItensPeriodoView`, `DashboardView`
-  - `urls.py`: `POST /api/produtos/extrair/`, `GET /api/categorias/`, `POST /api/notas/confirmar/`, `GET /api/notas/`, `GET /api/notas/<chave_acesso>/`, `DELETE /api/notas/<chave_acesso>/`, `GET /api/itens/` e `GET /api/dashboard/` (incluídos em `api/` no `urls.py` raiz)
-  - `services/`: extração via LLM com cache do histórico (`extracao.py`, `prompts.py`, `schemas.py`); `classificacao.py` (SLM local) está desligado, sem rota, e fica só no repositório. O tamanho do lote da extração é `TAMANHO_LOTE` em `extracao.py`.
-  - `tests/`: testes de extração (LLM mockada), classificação (SLM, pulados), confirmação, listagem/dashboard, categorias e models
+  - `models.py`: `Usuarios` (login por e-mail, `username = None`, exige `nome_completo`), `NotasFiscais` (PK = `chave_acesso` de 44 dígitos; `cnpj` + `nome_estabelecimento` do mercado), `Categorias` (`categoria` exibida + `grupo_canonico` único), `ProdutosNotasFiscais`
+  - `serializers.py`: `CustomUserCreateSerializer` (djoser) + serializers da nota (`NotaBaseSerializer`, `NotaSerializer`, `ItemNotaSerializer`, `ProdutoExtraidoSerializer`), da classificação (`ProdutoClassificarSerializer`, `ClassificarRequestSerializer`, `ProdutoClassificadoSerializer`), da confirmação (`CategoriaSerializer`, `ProdutoConfirmacaoSerializer`, `ConfirmarNotaSerializer`, `ProdutoSalvoSerializer`) e da listagem (`PeriodoQuerySerializer`, `NotaListaSerializer`, `NotaDetalheSerializer`)
+  - `views.py`: `ExtrairProdutosView`, `ClassificarProdutosView`, `CategoriasView`, `ConfirmarNotaView`, `NotasListView`, `NotaDetailView`, `DashboardView`
+  - `urls.py`: `POST /api/produtos/extrair/`, `POST /api/produtos/classificar/`, `GET /api/categorias/`, `POST /api/notas/confirmar/`, `GET /api/notas/`, `GET /api/notas/<chave_acesso>/`, `DELETE /api/notas/<chave_acesso>/` e `GET /api/dashboard/` (incluídos em `api/` no `urls.py` raiz)
+  - `services/`: extração via LLM (`extracao.py`, `prompts.py`, `schemas.py`) e classificação via SLM local (`classificacao.py`). O tamanho do lote da extração é `TAMANHO_LOTE` em `extracao.py`.
+  - `tests/`: testes de extração (LLM mockada), classificação (classificador mockado), confirmação, listagem/dashboard, categorias e models
 - `request_tests.py`: script manual com `requests` para testar os endpoints de auth
 
 ## Autenticação (rotas atuais)
@@ -46,28 +46,27 @@ uv run python manage.py test
 - `POST /auth/jwt/logout/`: invalida o refresh token
 - Recuperação de senha pelo fluxo `reset_password` do djoser. Em dev o e-mail sai no console.
 
-## Extração e classificação (`POST /api/produtos/extrair/`)
-- Recebe a nota (com `desconto` opcional, `valor_total` = soma dos itens − `desconto`, ou seja, líquido) e `itens`. Devolve `{"nota": {...}, "produtos": [...]}`. Não grava nada no banco.
-- Cada produto volta com `n_item`, `descricao`, `nome`, `marca`, `categoria_id`, `categoria`, `subcategoria_id`, `subcategoria`, `origem` (`historico` ou `llm`), `precisa_revisao` e os valores da nota. Não há campo `alimenticio`: o app cobre qualquer produto.
-- **Histórico primeiro:** antes da LLM, busca em `ProdutosNotasFiscais` das notas do usuário logado a mesma `descricao` (sem diferença de caixa e espaços nas pontas; vale a compra mais recente). Achou: reaproveita `nome`, `marca` e a subcategoria (com a categoria dela); o valor vem sempre da nota atual e **nada é atualizado no banco**. Não achou: vai para a LLM.
-- A LLM recebe `n_item` + `descricao` e, no prompt (`montar_system_prompt`), cada categoria com as subcategorias dela (`- Categoria: Sub1, Sub2...`). Devolve `categoria` + `subcategoria`, resolvidos em `_Catalogo.resolver` (sem acento e caixa): par exato; senão, uma subcategoria de nome único na lista vale sozinha (corrige a categoria); senão, só a categoria (se válida) com `subcategoria_id=None`. Sem subcategoria válida → `precisa_revisao=True`. A LLM não cria categorias nem subcategorias; o que não couber vai para "Outros › Outros".
-- Configuração da LLM: `LLM_MODEL`. A SLM local (Ollama, `OLLAMA_URL`...) não é mais usada.
+## Classificação (SLM local)
+- `POST /api/produtos/classificar/`: recebe `produtos` com `n_item`, `nome`/`descricao` e `alimenticio`; devolve `grupo`, `categoria_id`, `categoria`, `precisa_revisao` e `motivo`. Não grava nada no banco.
+- Chama o container `classificador-alimentos` em `OLLAMA_URL` (padrão `http://127.0.0.1:11434`). **Não usa `LLM_MODEL`**; a extração e a classificação são provedores diferentes.
+- `Categorias.grupo_canonico` mapeia os 16 grupos semeados pela migration `0008_seed_categorias`. A LLM não cria categorias; grupo sem categoria volta com `precisa_revisao=True`.
+- Configuração: `OLLAMA_URL`, `MODELO_CLASSIFICADOR`, `CLASSIFICADOR_TIMEOUT`, `CLASSIFICADOR_MAX_ITENS`.
+- Se a primeira resposta sair dos 16 grupos, o serviço tenta uma vez com a lista explícita de grupos.
+- Itens não alimentícios não são enviados ao modelo e voltam com `motivo="nao_alimenticio"`.
 
 ## Confirmação da nota
 - `POST /api/notas/confirmar/`: grava `NotasFiscais` + `ProdutosNotasFiscais` em `transaction.atomic()`, com `fk_usuario=request.user`.
-- **Todos** os itens são persistidos, cada um com `descricao`, `nome` e `subcategoria_id` obrigatórios. `categoria_id` é opcional; se vier, tem que ser a categoria da subcategoria (senão 400).
-- `nota.valor_total` é **líquido**: soma dos itens − `nota.desconto`. O bruto é a soma dos produtos (`total_produtos`). Total que não bate com soma − desconto → 400; desconto maior que a soma dos itens → 400. A migration `0011_valor_total_liquido` converte notas antigas com desconto.
-- `chave_acesso` duplicada → 409. Item sem nome ou subcategoria, subcategoria inexistente ou de outra categoria, `n_item` duplicado ou total incoerente → 400.
-- `GET /api/categorias/`: lista `id`, `categoria` e `subcategorias` (`id`, `subcategoria`) na ordem do frontend (`frontend/src/data/seed.js`): 9 categorias e 44 subcategorias, mais "Outros › Outros" (10 e 45 no banco; migration `0014_seed_categorias_subcategorias`). As migrations `0012`–`0014` apagaram as notas antigas, que usavam as 17 categorias genéricas.
-- Categorias criadas pelo usuário (o front já permite, só no navegador) ainda não existem no backend.
+- Apenas itens `alimenticio=True` são persistidos. Itens não alimentícios entram na validação do total, mas são ignorados na gravação.
+- `nota.valor_total` é o total do cupom. O dashboard deve somar apenas os produtos alimentícios para "gastos com alimentos".
+- `chave_acesso` duplicada → 409. Item alimentício sem categoria, categoria inexistente, `n_item` duplicado ou total incoerente → 400.
+- `GET /api/categorias/`: lista `id`, `categoria` e `grupo_canonico` para o front montar o seletor de categorias.
 
 ## Listagem e dashboard
-- `GET /api/notas/`: lista as notas do usuário autenticado. Filtros opcionais `inicio`/`fim` (`YYYY-MM-DD`). Cada item traz `valor_total`, `desconto`, `total_produtos` (soma dos produtos persistidos, bruto) e `qtd_produtos`.
+- `GET /api/notas/`: lista as notas do usuário autenticado. Filtros opcionais `inicio`/`fim` (`YYYY-MM-DD`). Cada item traz `valor_total` (total do cupom), `total_alimentos` (soma dos produtos alimentícios persistidos) e `qtd_produtos`.
 - `GET /api/notas/<chave_acesso>/`: detalhe da nota com produtos e categorias. Nota de outro usuário → 404.
 - `DELETE /api/notas/<chave_acesso>/`: exclui a nota do usuário e, em cascata, os produtos dela (204). Nota de outro usuário ou inexistente → 404.
-- `GET /api/itens/?inicio=&fim=`: os produtos das notas do usuário, achatados com os dados da nota (`chave_acesso`, `data_compra`, `cnpj`, `nome_estabelecimento`, `metodo_pag`), valores (brutos), `categoria`/`subcategoria` e ids. Da compra mais recente para a mais antiga, sem paginação. É a base dos gráficos de Finanças do frontend, que calcula os cartões no navegador.
-- `GET /api/dashboard/?inicio=&fim=`: `total_produtos`, `total_descontos`, `total_liquido` (= `total_cupons`), `qtd_notas`, `qtd_produtos`, `por_categoria` e `por_mes`.
-- `total_produtos` é a soma dos produtos persistidos (bruto, antes do desconto); `total_descontos` é a soma dos descontos; `total_liquido` (e `total_cupons`) é a soma dos `valor_total` das notas, já com o desconto. `por_categoria` soma os produtos (bruto): o desconto é do cupom inteiro e não é rateado. Cada categoria traz `categoria_id`, `categoria`, `total`, `quantidade` e `subcategorias` (`subcategoria_id`, `subcategoria`, `total`, `quantidade`), tudo da maior para a menor. `por_mes` vem das notas, com o desconto aplicado (`total`), mais `bruto` e `desconto`.
+- `GET /api/dashboard/?inicio=&fim=`: `total_alimentos`, `total_cupons`, `qtd_notas`, `qtd_produtos`, `por_categoria` e `por_mes`.
+- `total_alimentos` é a soma dos produtos persistidos (somente alimentos); `total_cupons` é a soma dos totais das notas e pode incluir itens não alimentícios do cupom.
 - Todas as consultas filtram por `fk_usuario=request.user`.
 
 ## Convenções
@@ -76,12 +75,12 @@ uv run python manage.py test
 - Use `settings.AUTH_USER_MODEL` / `get_user_model()`, nunca importe `Usuarios` direto em FKs.
 - Novas rotas da API devem exigir JWT por padrão (`JWTAuthentication` já é o padrão do DRF).
 
-## Regras para a LLM de extração
+## Regras para as LLMs (extração e classificação)
 - A LLM recebe só o texto necessário (`n_item` + `descricao`). **Valores (`un`, `valor_unitario`, `valor_total`) nunca passam pela LLM**; eles vêm do scraping e são juntados de volta pelo `n_item`.
 - Saída estruturada validada com Pydantic. Todo item enviado tem que voltar exatamente uma vez. Itens faltantes são reenviados uma vez e, se ainda faltarem, voltam com `precisa_revisao=True`.
-- Todo produto recebe nome, marca (ou nulo), categoria e subcategoria; não existe distinção entre alimento e não alimento.
+- Itens não alimentícios são identificados (`alimenticio=False`).
 - O provedor é configurável via `LLM_MODEL` no formato `provedor:modelo` (LangChain `init_chat_model`). Não fixe um provedor no código.
 - Respeite os limites dos campos do model (`nome` ≤ 100, `marca` ≤ 50).
 - Nos testes, substitua a chamada à LLM por mock; os testes não devem chamar APIs externas.
-- Categoria e subcategoria só podem ser um par já existente em `Categorias`/`Subcategorias` (nomes exatos, listados no prompt); a LLM não cria categorias nem subcategorias.
+- A classificação só usa categorias já existentes em `Categorias` (via `grupo_canonico`); a LLM não cria categorias novas.
 - Nada é gravado no banco antes de o usuário confirmar os itens.

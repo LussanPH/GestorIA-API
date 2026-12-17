@@ -10,7 +10,6 @@ from scrapping_module.consulta_nfce import (
     dv_chave_valido,
     ler_url_qrcode,
     mensagem_erro_sefaz,
-    parse_danfe_html,
 )
 
 BASE_URL = "http://nfce.sefaz.ce.gov.br/pages/ShowNFCe.html"
@@ -138,32 +137,3 @@ class ConsultarSefazTests(SimpleTestCase):
             "A SEFAZ-CE recusou a consulta: 999 - Regra de negócios",
         )
         self.assertEqual(mensagem_erro_sefaz(None), "A SEFAZ-CE não encontrou a nota.")
-
-
-HTML_COM_DESCONTO = """
-<table id="tabResult"><tr><td>
-  <span class="txtTit">ARROZ 1KG</span><span class="RCod">(Código: 1)</span>
-  <span class="Rqtd"><strong>Qtde.:</strong>1</span><span class="RUN"><strong>UN:</strong>UN</span>
-  <span class="RvlUnit"><strong>Vl. Unit.:</strong>10,00</span><span class="valor">10,00</span>
-</td></tr></table>
-<div id="totalNota">
-  <div><label>Valor total R$:</label><span class="totalNumb">10,00</span></div>
-  <div><label>Descontos R$:</label><span class="totalNumb">1,50</span></div>
-</div>
-<div id="infos">Número: 1 Série: 1 Emissão: 05/03/2026 10:00:00 Ambiente de Produção</div>
-"""
-
-
-class ParseDanfeDescontoTests(SimpleTestCase):
-    def test_devolve_o_desconto_da_nota(self):
-        nota = parse_danfe_html(HTML_COM_DESCONTO)
-        self.assertEqual(nota["desconto"], "1.50")
-        self.assertEqual(nota["descontos"], "1.50")  # nome antigo, mantido
-        self.assertEqual(nota["valor_bruto"], "10.00")  # soma dos itens, antes do desconto
-        self.assertEqual(nota["valor_total"], "8.50")  # líquido: soma dos itens − desconto
-
-    def test_sem_linha_de_desconto_devolve_zero(self):
-        html = HTML_COM_DESCONTO.replace("Descontos R$:", "Outros R$:")
-        nota = parse_danfe_html(html)
-        self.assertEqual(nota["desconto"], "0.00")
-        self.assertEqual(nota["valor_total"], "10.00")  # sem desconto, líquido = bruto
