@@ -2,21 +2,18 @@ from django.urls import path
 
 from .views import (
     CategoriasView,
-    ClassificarProdutosView,
     ConfirmarNotaView,
     DashboardView,
     ExtrairProdutosView,
+    ItensPeriodoView,
     NotaDetailView,
     NotasListView,
 )
 
 urlpatterns = [
     path("produtos/extrair/", ExtrairProdutosView.as_view(), name="produtos-extrair"),
-    path(
-        "produtos/classificar/",
-        ClassificarProdutosView.as_view(),
-        name="produtos-classificar",
-    ),
+    # "produtos/classificar/" (SLM local) está desligada: a classificação é
+    # feita em "produtos/extrair/".
     path("categorias/", CategoriasView.as_view(), name="categorias"),
     # "notas/confirmar/" precisa vir antes do detalhe dinâmico.
     path("notas/confirmar/", ConfirmarNotaView.as_view(), name="notas-confirmar"),
@@ -26,5 +23,6 @@ urlpatterns = [
         NotaDetailView.as_view(),
         name="nota-detalhe",
     ),
+    path("itens/", ItensPeriodoView.as_view(), name="itens"),
     path("dashboard/", DashboardView.as_view(), name="dashboard"),
 ]

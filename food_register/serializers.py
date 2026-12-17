@@ -6,7 +6,7 @@ from djoser.serializers import UserCreateSerializer
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Categorias, NotasFiscais, ProdutosNotasFiscais
+from .models import Categorias, NotasFiscais, ProdutosNotasFiscais, Subcategorias
 
 
 User = get_user_model()
@@ -26,13 +26,35 @@ class CustomUserCreateSerializer(UserCreateSerializer):
 # Correspondência com o XML fictício:
 #   <numero>          -> chave_acesso
 #   <data>            -> data_compra
-#   <total>           -> valor_total
+#   <total>           -> valor_total   (líquido: soma dos itens − desconto)
 #   <item>/<produto>  -> descricao   (texto bruto; a LLM gera "nome" e "marca")
 #   <quantidade>      -> un
 #   <valor_unitario>  -> valor_unitario
 #   <valor_total>     -> valor_total
 
 TOLERANCIA = Decimal("0.01")  # arredondamento de centavos
+
+
+def _erros_do_total(nota, soma):
+    """Erros de coerência entre o total da nota, o desconto e a soma dos itens.
+
+    ``valor_total`` é líquido: soma dos itens − desconto. O desconto não pode
+    passar da soma dos itens (o total não fica negativo).
+    """
+    desconto = nota["desconto"]
+    if desconto > soma + TOLERANCIA:
+        return {
+            "desconto": f"O desconto ({desconto}) não pode ser maior que a soma dos itens ({soma})."
+        }
+    esperado = soma - desconto
+    if abs(esperado - nota["valor_total"]) > TOLERANCIA:
+        return {
+            "valor_total": (
+                f"O total da nota ({nota['valor_total']}) deve ser a soma dos itens ({soma}) "
+                f"menos o desconto ({desconto}) = {esperado}."
+            )
+        }
+    return None
 
 
 class ItemNotaSerializer(serializers.Serializer):
@@ -57,7 +79,12 @@ class NotaBaseSerializer(serializers.Serializer):
         error_messages={"invalid": "A chave de acesso deve conter apenas dígitos (até 44)."},
     )
     data_compra = serializers.DateField()
+    # Total líquido: soma dos itens − desconto.
     valor_total = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"))
+    # Desconto do cupom (a nota inteira, não um item).
+    desconto = serializers.DecimalField(
+        max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, default=Decimal("0")
+    )
     # O XML fictício não traz CNPJ nem método de pagamento.
     # CNPJ: 12 posições alfanuméricas + 2 dígitos verificadores (aceita o CNPJ numérico atual).
     cnpj = serializers.RegexField(r"^[0-9]{12}\d{2}$", required=False, allow_blank=True, default="")
@@ -70,10 +97,9 @@ class NotaSerializer(NotaBaseSerializer):
 
     def validate(self, nota):
         soma = sum(i["valor_total"] for i in nota["itens"])
-        if abs(soma - nota["valor_total"]) > TOLERANCIA:
-            raise serializers.ValidationError({
-                "valor_total": f"A soma dos itens ({soma}) difere do total da nota ({nota['valor_total']})."
-            })
+        erros = _erros_do_total(nota, soma)
+        if erros:
+            raise serializers.ValidationError(erros)
         return nota
 
 
@@ -82,7 +108,12 @@ class ProdutoExtraidoSerializer(serializers.Serializer):
     descricao = serializers.CharField()
     nome = serializers.CharField(allow_null=True)
     marca = serializers.CharField(allow_null=True)
-    alimenticio = serializers.BooleanField()
+    categoria_id = serializers.IntegerField(allow_null=True)
+    categoria = serializers.CharField(allow_null=True)
+    subcategoria_id = serializers.IntegerField(allow_null=True)
+    subcategoria = serializers.CharField(allow_null=True)
+    # "historico" = reaproveitado de uma compra anterior; "llm" = extraído agora.
+    origem = serializers.CharField()
     precisa_revisao = serializers.BooleanField()
     un = serializers.DecimalField(max_digits=10, decimal_places=3)
     valor_unitario = serializers.DecimalField(max_digits=10, decimal_places=2)
@@ -139,10 +170,18 @@ class ProdutoClassificadoSerializer(serializers.Serializer):
 
 # Serializers do GET /api/categorias/ e do POST /api/notas/confirmar/.
 
+class SubcategoriaSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Subcategorias
+        fields = ("id", "subcategoria")
+
+
 class CategoriaSerializer(serializers.ModelSerializer):
+    subcategorias = SubcategoriaSerializer(many=True, read_only=True)
+
     class Meta:
         model = Categorias
-        fields = ("id", "categoria", "grupo_canonico")
+        fields = ("id", "categoria", "subcategorias")
 
 
 class ProdutoConfirmacaoSerializer(serializers.Serializer):
@@ -154,7 +193,6 @@ class ProdutoConfirmacaoSerializer(serializers.Serializer):
     marca = serializers.CharField(
         max_length=50, allow_blank=True, allow_null=True, required=False, default=""
     )
-    alimenticio = serializers.BooleanField()
     un = serializers.DecimalField(
         max_digits=10, decimal_places=3, min_value=Decimal("0.001")
     )
@@ -164,6 +202,10 @@ class ProdutoConfirmacaoSerializer(serializers.Serializer):
     valor_total = serializers.DecimalField(
         max_digits=10, decimal_places=2, min_value=Decimal("0")
     )
+    subcategoria_id = serializers.IntegerField(
+        allow_null=True, required=False, default=None
+    )
+    # Opcional: a categoria vem da subcategoria. Se vier, tem que bater com ela.
     categoria_id = serializers.IntegerField(
         allow_null=True, required=False, default=None
     )
@@ -175,15 +217,10 @@ class ProdutoConfirmacaoSerializer(serializers.Serializer):
                 f"'{item['descricao']}': un × valor_unitario = {esperado:.2f}, "
                 f"mas valor_total é {item['valor_total']}."
             )
-        if item["alimenticio"]:
-            if not (item.get("nome") or "").strip():
-                raise serializers.ValidationError(
-                    "Item alimentício precisa de 'nome'."
-                )
-            if item.get("categoria_id") is None:
-                raise serializers.ValidationError(
-                    "Item alimentício precisa de 'categoria_id'."
-                )
+        if not (item.get("nome") or "").strip():
+            raise serializers.ValidationError("Todo item precisa de 'nome'.")
+        if item.get("subcategoria_id") is None:
+            raise serializers.ValidationError("Todo item precisa de 'subcategoria_id'.")
         return item
 
 
@@ -201,47 +238,52 @@ class ConfirmarNotaSerializer(serializers.Serializer):
                 {"produtos": "Cada 'n_item' deve aparecer uma única vez."}
             )
 
-        # O total é validado com todos os itens (alimentos + não alimentos).
         soma = sum(produto["valor_total"] for produto in produtos)
-        if abs(soma - nota["valor_total"]) > TOLERANCIA:
-            raise serializers.ValidationError({
-                "nota": {
-                    "valor_total": (
-                        f"A soma dos itens ({soma}) difere do total da nota "
-                        f"({nota['valor_total']})."
-                    )
-                }
-            })
+        erros = _erros_do_total(nota, soma)
+        if erros:
+            raise serializers.ValidationError({"nota": erros})
 
-        alimentos = [p for p in produtos if p["alimenticio"]]
-        if not alimentos:
-            raise serializers.ValidationError(
-                {"produtos": "Nenhum item alimentício para salvar."}
-            )
-
-        categoria_ids = {p["categoria_id"] for p in alimentos}
-        existentes = set(
-            Categorias.objects.filter(id__in=categoria_ids).values_list(
-                "id", flat=True
+        subcategoria_ids = {p["subcategoria_id"] for p in produtos}
+        categoria_da_sub = dict(
+            Subcategorias.objects.filter(id__in=subcategoria_ids).values_list(
+                "id", "categoria_fk_id"
             )
         )
-        faltando = categoria_ids - existentes
+        faltando = subcategoria_ids - set(categoria_da_sub)
         if faltando:
             raise serializers.ValidationError({
-                "produtos": f"Categorias inexistentes: {sorted(faltando)}."
+                "produtos": f"Subcategorias inexistentes: {sorted(faltando)}."
+            })
+
+        divergentes = sorted(
+            p["n_item"] for p in produtos
+            if p.get("categoria_id") is not None
+            and p["categoria_id"] != categoria_da_sub[p["subcategoria_id"]]
+        )
+        if divergentes:
+            raise serializers.ValidationError({
+                "produtos": (
+                    "A subcategoria não pertence à categoria informada "
+                    f"(n_item {divergentes})."
+                )
             })
 
         return dados
 
 
 class ProdutoSalvoSerializer(serializers.ModelSerializer):
-    categoria_id = serializers.IntegerField(source="categoria_fk_id")
-    categoria = serializers.CharField(source="categoria_fk.categoria")
+    # A categoria do produto é a da subcategoria. Quem usa este serializer deve
+    # fazer select_related/prefetch de "subcategoria_fk__categoria_fk".
+    categoria_id = serializers.IntegerField(source="subcategoria_fk.categoria_fk_id")
+    categoria = serializers.CharField(source="subcategoria_fk.categoria_fk.categoria")
+    subcategoria_id = serializers.IntegerField(source="subcategoria_fk_id")
+    subcategoria = serializers.CharField(source="subcategoria_fk.subcategoria")
 
     class Meta:
         model = ProdutosNotasFiscais
         fields = (
             "id",
+            "descricao",
             "nome",
             "marca",
             "un",
@@ -249,7 +291,31 @@ class ProdutoSalvoSerializer(serializers.ModelSerializer):
             "valor_total",
             "categoria_id",
             "categoria",
+            "subcategoria_id",
+            "subcategoria",
         )
+
+
+class ItemPeriodoSerializer(ProdutoSalvoSerializer):
+    """Item de GET /api/itens/: o produto com os dados da nota dele, achatado.
+
+    O frontend monta os gráficos de Finanças a partir destes itens.
+    """
+    chave_acesso = serializers.CharField(source="nota_fk.chave_acesso")
+    data_compra = serializers.DateField(source="nota_fk.data_compra")
+    cnpj = serializers.CharField(source="nota_fk.cnpj")
+    nome_estabelecimento = serializers.CharField(source="nota_fk.nome_estabelecimento")
+    metodo_pag = serializers.CharField(source="nota_fk.metodo_pag")
+
+    class Meta(ProdutoSalvoSerializer.Meta):
+        fields = (
+            "id",
+            "chave_acesso",
+            "data_compra",
+            "cnpj",
+            "nome_estabelecimento",
+            "metodo_pag",
+        ) + ProdutoSalvoSerializer.Meta.fields[1:]
 
 
 # Serializers da listagem de notas e do dashboard.
@@ -272,7 +338,7 @@ class PeriodoQuerySerializer(serializers.Serializer):
 
 class NotaListaSerializer(serializers.ModelSerializer):
     qtd_produtos = serializers.SerializerMethodField()
-    total_alimentos = serializers.SerializerMethodField()
+    total_produtos = serializers.SerializerMethodField()
 
     class Meta:
         model = NotasFiscais
@@ -280,11 +346,12 @@ class NotaListaSerializer(serializers.ModelSerializer):
             "chave_acesso",
             "data_compra",
             "valor_total",
+            "desconto",
             "cnpj",
             "nome_estabelecimento",
             "metodo_pag",
             "qtd_produtos",
-            "total_alimentos",
+            "total_produtos",
         )
 
     def get_qtd_produtos(self, obj):
@@ -293,8 +360,8 @@ class NotaListaSerializer(serializers.ModelSerializer):
             qtd = obj.produtosnotasfiscais_set.count()
         return qtd
 
-    def get_total_alimentos(self, obj):
-        total = getattr(obj, "total_alimentos", None)
+    def get_total_produtos(self, obj):
+        total = getattr(obj, "total_produtos", None)
         if total is None:
             total = obj.produtosnotasfiscais_set.aggregate(
                 total=Sum("valor_total")
@@ -307,7 +374,7 @@ class NotaDetalheSerializer(serializers.ModelSerializer):
         many=True, source="produtosnotasfiscais_set"
     )
     qtd_produtos = serializers.SerializerMethodField()
-    total_alimentos = serializers.SerializerMethodField()
+    total_produtos = serializers.SerializerMethodField()
 
     class Meta:
         model = NotasFiscais
@@ -315,18 +382,19 @@ class NotaDetalheSerializer(serializers.ModelSerializer):
             "chave_acesso",
             "data_compra",
             "valor_total",
+            "desconto",
             "cnpj",
             "nome_estabelecimento",
             "metodo_pag",
             "qtd_produtos",
-            "total_alimentos",
+            "total_produtos",
             "produtos",
         )
 
     def get_qtd_produtos(self, obj):
         return obj.produtosnotasfiscais_set.count()
 
-    def get_total_alimentos(self, obj):
+    def get_total_produtos(self, obj):
         total = obj.produtosnotasfiscais_set.aggregate(
             total=Sum("valor_total")
         )["total"]

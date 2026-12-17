@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import Categorias, Usuarios
+from .models import Categorias, Subcategorias, Usuarios
 
 
 @admin.register(Usuarios)
@@ -24,11 +24,26 @@ class CustomUserAdmin(UserAdmin):
     )
 
 
+class SubcategoriasInline(admin.TabularInline):
+    model = Subcategorias
+    extra = 0
+    ordering = ('id',)
+
+
 @admin.register(Categorias)
 class CategoriasAdmin(admin.ModelAdmin):
-    list_display = ('id', 'categoria', 'grupo_canonico')
-    search_fields = ('categoria', 'grupo_canonico')
-    ordering = ('categoria',)
+    list_display = ('id', 'categoria')
+    search_fields = ('categoria', 'subcategorias__subcategoria')
+    ordering = ('id',)
+    inlines = (SubcategoriasInline,)
+
+
+@admin.register(Subcategorias)
+class SubcategoriasAdmin(admin.ModelAdmin):
+    list_display = ('id', 'subcategoria', 'categoria_fk')
+    list_filter = ('categoria_fk',)
+    search_fields = ('subcategoria',)
+    ordering = ('categoria_fk_id', 'id')
 
 
 
