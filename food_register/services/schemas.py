@@ -3,7 +3,8 @@
 A LLM recebe apenas {n_item, descricao} e devolve estes campos.
 Valores (un, valor_unitario, valor_total) NUNCA passam pela LLM.
 Os nomes "nome" e "marca" são os mesmos de ProdutosNotasFiscais; "categoria"
-é o texto de uma linha de Categorias.
+é o texto de uma linha de Categorias e "subcategoria" o de uma das
+Subcategorias dela.
 """
 from pydantic import BaseModel, Field
 
@@ -24,8 +25,15 @@ class ProdutoExtraido(BaseModel):
     categoria: str | None = Field(
         default=None,
         description=(
-            "Exatamente um dos nomes da lista de categorias do prompt, "
+            "Exatamente um dos nomes de categoria da lista do prompt, "
             "sem alterar a grafia."
+        ),
+    )
+    subcategoria: str | None = Field(
+        default=None,
+        description=(
+            "Exatamente uma das subcategorias listadas para a categoria "
+            "escolhida, sem alterar a grafia."
         ),
     )
 

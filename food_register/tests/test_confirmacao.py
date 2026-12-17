@@ -1,7 +1,7 @@
 """Testes do POST /api/notas/confirmar/.
 
 Todos os itens da nota são gravados (o app cobre qualquer tipo de produto);
-cada item precisa de nome e categoria.
+cada item precisa de nome e subcategoria (a categoria vem dela).
 """
 from decimal import Decimal
 
@@ -9,7 +9,8 @@ from django.contrib.auth import get_user_model
 from django.db.models import ProtectedError
 from rest_framework.test import APITestCase
 
-from food_register.models import Categorias, NotasFiscais, ProdutosNotasFiscais
+from food_register.models import NotasFiscais, ProdutosNotasFiscais
+from food_register.tests.test_categorias import subcategoria
 
 URL = "/api/notas/confirmar/"
 
@@ -20,8 +21,8 @@ class ConfirmarNotaViewTests(APITestCase):
             "nota@exemplo.com", "senha123", nome_completo="Teste Nota"
         )
         self.client.force_authenticate(self.user)
-        self.alimentos = Categorias.objects.get(categoria="Alimentos")
-        self.limpeza = Categorias.objects.get(categoria="Limpeza doméstica")
+        self.mercearia = subcategoria("Alimentos e bebidas", "Mercearia")
+        self.louca = subcategoria("Limpeza", "Louça")
 
     def payload(self):
         return {
@@ -43,7 +44,7 @@ class ConfirmarNotaViewTests(APITestCase):
                     "un": "1.000",
                     "valor_unitario": "10.00",
                     "valor_total": "10.00",
-                    "categoria_id": self.alimentos.id,
+                    "subcategoria_id": self.mercearia.id,
                 },
                 {
                     "n_item": 2,
@@ -53,7 +54,7 @@ class ConfirmarNotaViewTests(APITestCase):
                     "un": "1.000",
                     "valor_unitario": "15.00",
                     "valor_total": "15.00",
-                    "categoria_id": self.alimentos.id,
+                    "subcategoria_id": self.mercearia.id,
                 },
                 {
                     "n_item": 3,
@@ -63,7 +64,7 @@ class ConfirmarNotaViewTests(APITestCase):
                     "un": "1.000",
                     "valor_unitario": "5.00",
                     "valor_total": "5.00",
-                    "categoria_id": self.limpeza.id,
+                    "subcategoria_id": self.louca.id,
                 },
             ],
         }
@@ -78,8 +79,15 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertEqual(corpo["nota"]["desconto"], "2.50")
         self.assertEqual(len(corpo["produtos"]), 3)
         self.assertEqual(
-            {produto["categoria"] for produto in corpo["produtos"]},
-            {"Alimentos", "Limpeza doméstica"},
+            [
+                (p["categoria_id"], p["categoria"], p["subcategoria_id"], p["subcategoria"])
+                for p in corpo["produtos"]
+            ],
+            [
+                (self.mercearia.categoria_fk_id, "Alimentos e bebidas", self.mercearia.id, "Mercearia"),
+                (self.mercearia.categoria_fk_id, "Alimentos e bebidas", self.mercearia.id, "Mercearia"),
+                (self.louca.categoria_fk_id, "Limpeza", self.louca.id, "Louça"),
+            ],
         )
         self.assertEqual(
             {produto["marca"] for produto in corpo["produtos"]},
@@ -91,6 +99,10 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertEqual(nota.valor_total, Decimal("27.50"))
         self.assertEqual(nota.desconto, Decimal("2.50"))
         self.assertEqual(ProdutosNotasFiscais.objects.count(), 3)
+        self.assertEqual(
+            ProdutosNotasFiscais.objects.get(descricao="DETERGENTE 500ML").subcategoria_fk,
+            self.louca,
+        )
         self.assertEqual(
             sum(p.valor_total for p in ProdutosNotasFiscais.objects.all()),
             Decimal("30.00"),
@@ -160,11 +172,33 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
 
-    def test_item_sem_categoria_retorna_400(self):
+    def test_item_sem_subcategoria_retorna_400(self):
         dados = self.payload()
-        dados["produtos"][2]["categoria_id"] = None
+        dados["produtos"][2]["subcategoria_id"] = None
         resposta = self.client.post(URL, dados, format="json")
         self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_item_so_com_categoria_retorna_400(self):
+        dados = self.payload()
+        del dados["produtos"][2]["subcategoria_id"]
+        dados["produtos"][2]["categoria_id"] = self.louca.categoria_fk_id
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(NotasFiscais.objects.count(), 0)
+
+    def test_categoria_coerente_com_a_subcategoria_e_aceita(self):
+        dados = self.payload()
+        dados["produtos"][2]["categoria_id"] = self.louca.categoria_fk_id
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 201)
+
+    def test_categoria_divergente_da_subcategoria_retorna_400(self):
+        dados = self.payload()
+        dados["produtos"][2]["categoria_id"] = self.mercearia.categoria_fk_id
+        resposta = self.client.post(URL, dados, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("produtos", resposta.json())
         self.assertEqual(NotasFiscais.objects.count(), 0)
 
     def test_item_sem_nome_retorna_400(self):
@@ -174,9 +208,9 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
 
-    def test_categoria_inexistente_retorna_400(self):
+    def test_subcategoria_inexistente_retorna_400(self):
         dados = self.payload()
-        dados["produtos"][0]["categoria_id"] = 999999
+        dados["produtos"][0]["subcategoria_id"] = 999999
         resposta = self.client.post(URL, dados, format="json")
         self.assertEqual(resposta.status_code, 400)
         self.assertEqual(NotasFiscais.objects.count(), 0)
@@ -208,7 +242,11 @@ class ConfirmarNotaViewTests(APITestCase):
         self.assertIn(resposta.status_code, (401, 403))
         self.assertEqual(NotasFiscais.objects.count(), 0)
 
-    def test_categoria_com_produtos_nao_pode_ser_apagada(self):
+    def test_subcategoria_com_produtos_nao_pode_ser_apagada(self):
         self.client.post(URL, self.payload(), format="json")
         with self.assertRaises(ProtectedError):
-            self.alimentos.delete()
+            self.mercearia.delete()
+
+    def test_categoria_com_subcategorias_nao_pode_ser_apagada(self):
+        with self.assertRaises(ProtectedError):
+            self.louca.categoria_fk.delete()
