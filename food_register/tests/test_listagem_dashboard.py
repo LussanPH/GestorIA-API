@@ -5,10 +5,12 @@ from decimal import Decimal
 from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
-from food_register.models import Categorias, NotasFiscais, ProdutosNotasFiscais
+from food_register.models import NotasFiscais, ProdutosNotasFiscais
+from food_register.tests.test_categorias import subcategoria
 
 NOTAS_URL = "/api/notas/"
 DASHBOARD_URL = "/api/dashboard/"
+ITENS_URL = "/api/itens/"
 
 
 class ListagemDashboardTests(APITestCase):
@@ -21,16 +23,16 @@ class ListagemDashboardTests(APITestCase):
         )
         self.client.force_authenticate(self.user)
 
-        self.alimentos = Categorias.objects.get(categoria="Alimentos")
-        self.limpeza = Categorias.objects.get(categoria="Limpeza doméstica")
-        self.bebidas = Categorias.objects.get(categoria="Bebidas não alcoólicas")
+        self.mercearia = subcategoria("Alimentos e bebidas", "Mercearia")
+        self.bebidas = subcategoria("Alimentos e bebidas", "Bebidas")
+        self.louca = subcategoria("Limpeza", "Louça")
 
         # valor_total é líquido: 25,00 dos produtos − 2,50 de desconto.
         self.nota1 = self._criar_nota(
             "1", self.user, date(2026, 11, 1), "22.50", desconto="2.50"
         )
-        self._criar_produto(self.nota1, "Arroz", "10.00", self.alimentos)
-        self._criar_produto(self.nota1, "Detergente", "15.00", self.limpeza)
+        self._criar_produto(self.nota1, "Arroz", "10.00", self.mercearia)
+        self._criar_produto(self.nota1, "Detergente", "15.00", self.louca)
 
         self.nota2 = self._criar_nota("2", self.user, date(2026, 10, 15), "8.00")
         self._criar_produto(self.nota2, "Café", "8.00", self.bebidas)
@@ -39,7 +41,7 @@ class ListagemDashboardTests(APITestCase):
             "3", self.outro, date(2026, 11, 2), "99.00"
         )
         self._criar_produto(
-            self.nota_outro, "Picanha", "99.00", self.alimentos
+            self.nota_outro, "Picanha", "99.00", self.mercearia
         )
 
     def _criar_nota(self, chave, usuario, data, total, desconto="0"):
@@ -54,7 +56,7 @@ class ListagemDashboardTests(APITestCase):
             metodo_pag="pix",
         )
 
-    def _criar_produto(self, nota, nome, total, categoria):
+    def _criar_produto(self, nota, nome, total, sub):
         return ProdutosNotasFiscais.objects.create(
             nota_fk=nota,
             un=Decimal("1.000"),
@@ -63,7 +65,7 @@ class ListagemDashboardTests(APITestCase):
             descricao=nome.upper(),
             nome=nome,
             marca="nao_identificada",
-            categoria_fk=categoria,
+            subcategoria_fk=sub,
         )
 
     def test_lista_somente_notas_do_usuario(self):
@@ -110,8 +112,14 @@ class ListagemDashboardTests(APITestCase):
         self.assertEqual(dados["desconto"], "2.50")
         self.assertEqual(len(dados["produtos"]), 2)
         self.assertEqual(
-            {produto["categoria"] for produto in dados["produtos"]},
-            {"Alimentos", "Limpeza doméstica"},
+            {
+                (p["categoria"], p["subcategoria_id"], p["subcategoria"])
+                for p in dados["produtos"]
+            },
+            {
+                ("Alimentos e bebidas", self.mercearia.id, "Mercearia"),
+                ("Limpeza", self.louca.id, "Louça"),
+            },
         )
         self.assertEqual(
             {produto["descricao"] for produto in dados["produtos"]},
@@ -172,7 +180,23 @@ class ListagemDashboardTests(APITestCase):
         self.assertEqual(dados["total_liquido"], "8.00")
         self.assertEqual(dados["total_cupons"], "8.00")
         self.assertEqual(
-            [c["categoria"] for c in dados["por_categoria"]], ["Bebidas não alcoólicas"]
+            dados["por_categoria"],
+            [
+                {
+                    "categoria_id": self.bebidas.categoria_fk_id,
+                    "categoria": "Alimentos e bebidas",
+                    "total": "8.00",
+                    "quantidade": 1,
+                    "subcategorias": [
+                        {
+                            "subcategoria_id": self.bebidas.id,
+                            "subcategoria": "Bebidas",
+                            "total": "8.00",
+                            "quantidade": 1,
+                        },
+                    ],
+                },
+            ],
         )
 
     def test_dashboard_geral(self):
@@ -190,18 +214,18 @@ class ListagemDashboardTests(APITestCase):
         self.assertIsNone(dados["periodo"]["inicio"])
         self.assertIsNone(dados["periodo"]["fim"])
 
-        por_categoria = {
-            item["categoria"]: item["total"]
-            for item in dados["por_categoria"]
-        }
         # Por categoria fica bruto: o desconto é do cupom e não é rateado.
+        # Categorias e subcategorias vêm da maior para a menor.
         self.assertEqual(
-            por_categoria,
-            {
-                "Alimentos": "10.00",
-                "Limpeza doméstica": "15.00",
-                "Bebidas não alcoólicas": "8.00",
-            },
+            [
+                (c["categoria"], c["total"], c["quantidade"],
+                 [(s["subcategoria"], s["total"], s["quantidade"]) for s in c["subcategorias"]])
+                for c in dados["por_categoria"]
+            ],
+            [
+                ("Alimentos e bebidas", "18.00", 2, [("Mercearia", "10.00", 1), ("Bebidas", "8.00", 1)]),
+                ("Limpeza", "15.00", 1, [("Louça", "15.00", 1)]),
+            ],
         )
         # Por mês usa o total das notas, com o desconto aplicado.
         self.assertEqual(
@@ -226,8 +250,8 @@ class ListagemDashboardTests(APITestCase):
         self.assertEqual(dados["qtd_notas"], 1)
         self.assertEqual(dados["qtd_produtos"], 2)
         self.assertEqual(
-            {item["categoria"] for item in dados["por_categoria"]},
-            {"Alimentos", "Limpeza doméstica"},
+            [(c["categoria"], c["total"]) for c in dados["por_categoria"]],
+            [("Limpeza", "15.00"), ("Alimentos e bebidas", "10.00")],
         )
 
     def test_dashboard_periodo_vazio(self):
@@ -254,6 +278,45 @@ class ListagemDashboardTests(APITestCase):
 
     def test_exige_autenticacao(self):
         self.client.force_authenticate(None)
-        for url in (NOTAS_URL, f"{NOTAS_URL}1/", DASHBOARD_URL):
+        for url in (NOTAS_URL, f"{NOTAS_URL}1/", DASHBOARD_URL, ITENS_URL):
             with self.subTest(url=url):
                 self.assertIn(self.client.get(url).status_code, (401, 403))
+
+    def test_itens_do_usuario_com_dados_da_nota(self):
+        resposta = self.client.get(ITENS_URL)
+
+        self.assertEqual(resposta.status_code, 200)
+        dados = resposta.json()
+        # Só os itens do usuário, da compra mais recente para a mais antiga.
+        self.assertEqual([i["nome"] for i in dados], ["Arroz", "Detergente", "Café"])
+        self.assertEqual(
+            dados[1],
+            {
+                "id": dados[1]["id"],
+                "chave_acesso": "1",
+                "data_compra": "2026-11-01",
+                "cnpj": "",
+                "nome_estabelecimento": "Mercado Teste",
+                "metodo_pag": "pix",
+                "descricao": "DETERGENTE",
+                "nome": "Detergente",
+                "marca": "nao_identificada",
+                "un": "1.000",
+                "valor_unitario": "15.00",
+                "valor_total": "15.00",
+                "categoria_id": self.louca.categoria_fk_id,
+                "categoria": "Limpeza",
+                "subcategoria_id": self.louca.id,
+                "subcategoria": "Louça",
+            },
+        )
+
+    def test_itens_filtra_por_periodo(self):
+        resposta = self.client.get(ITENS_URL, {"inicio": "2026-10-01", "fim": "2026-10-31"})
+
+        self.assertEqual(resposta.status_code, 200)
+        self.assertEqual([i["nome"] for i in resposta.json()], ["Café"])
+
+    def test_itens_periodo_invalido_retorna_400(self):
+        resposta = self.client.get(ITENS_URL, {"inicio": "2026-11-02", "fim": "2026-11-01"})
+        self.assertEqual(resposta.status_code, 400)

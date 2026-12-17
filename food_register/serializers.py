@@ -6,7 +6,7 @@ from djoser.serializers import UserCreateSerializer
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import Categorias, NotasFiscais, ProdutosNotasFiscais
+from .models import Categorias, NotasFiscais, ProdutosNotasFiscais, Subcategorias
 
 
 User = get_user_model()
@@ -110,6 +110,8 @@ class ProdutoExtraidoSerializer(serializers.Serializer):
     marca = serializers.CharField(allow_null=True)
     categoria_id = serializers.IntegerField(allow_null=True)
     categoria = serializers.CharField(allow_null=True)
+    subcategoria_id = serializers.IntegerField(allow_null=True)
+    subcategoria = serializers.CharField(allow_null=True)
     # "historico" = reaproveitado de uma compra anterior; "llm" = extraído agora.
     origem = serializers.CharField()
     precisa_revisao = serializers.BooleanField()
@@ -168,10 +170,18 @@ class ProdutoClassificadoSerializer(serializers.Serializer):
 
 # Serializers do GET /api/categorias/ e do POST /api/notas/confirmar/.
 
+class SubcategoriaSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Subcategorias
+        fields = ("id", "subcategoria")
+
+
 class CategoriaSerializer(serializers.ModelSerializer):
+    subcategorias = SubcategoriaSerializer(many=True, read_only=True)
+
     class Meta:
         model = Categorias
-        fields = ("id", "categoria")
+        fields = ("id", "categoria", "subcategorias")
 
 
 class ProdutoConfirmacaoSerializer(serializers.Serializer):
@@ -192,6 +202,10 @@ class ProdutoConfirmacaoSerializer(serializers.Serializer):
     valor_total = serializers.DecimalField(
         max_digits=10, decimal_places=2, min_value=Decimal("0")
     )
+    subcategoria_id = serializers.IntegerField(
+        allow_null=True, required=False, default=None
+    )
+    # Opcional: a categoria vem da subcategoria. Se vier, tem que bater com ela.
     categoria_id = serializers.IntegerField(
         allow_null=True, required=False, default=None
     )
@@ -205,8 +219,8 @@ class ProdutoConfirmacaoSerializer(serializers.Serializer):
             )
         if not (item.get("nome") or "").strip():
             raise serializers.ValidationError("Todo item precisa de 'nome'.")
-        if item.get("categoria_id") is None:
-            raise serializers.ValidationError("Todo item precisa de 'categoria_id'.")
+        if item.get("subcategoria_id") is None:
+            raise serializers.ValidationError("Todo item precisa de 'subcategoria_id'.")
         return item
 
 
@@ -229,24 +243,41 @@ class ConfirmarNotaSerializer(serializers.Serializer):
         if erros:
             raise serializers.ValidationError({"nota": erros})
 
-        categoria_ids = {p["categoria_id"] for p in produtos}
-        existentes = set(
-            Categorias.objects.filter(id__in=categoria_ids).values_list(
-                "id", flat=True
+        subcategoria_ids = {p["subcategoria_id"] for p in produtos}
+        categoria_da_sub = dict(
+            Subcategorias.objects.filter(id__in=subcategoria_ids).values_list(
+                "id", "categoria_fk_id"
             )
         )
-        faltando = categoria_ids - existentes
+        faltando = subcategoria_ids - set(categoria_da_sub)
         if faltando:
             raise serializers.ValidationError({
-                "produtos": f"Categorias inexistentes: {sorted(faltando)}."
+                "produtos": f"Subcategorias inexistentes: {sorted(faltando)}."
+            })
+
+        divergentes = sorted(
+            p["n_item"] for p in produtos
+            if p.get("categoria_id") is not None
+            and p["categoria_id"] != categoria_da_sub[p["subcategoria_id"]]
+        )
+        if divergentes:
+            raise serializers.ValidationError({
+                "produtos": (
+                    "A subcategoria não pertence à categoria informada "
+                    f"(n_item {divergentes})."
+                )
             })
 
         return dados
 
 
 class ProdutoSalvoSerializer(serializers.ModelSerializer):
-    categoria_id = serializers.IntegerField(source="categoria_fk_id")
-    categoria = serializers.CharField(source="categoria_fk.categoria")
+    # A categoria do produto é a da subcategoria. Quem usa este serializer deve
+    # fazer select_related/prefetch de "subcategoria_fk__categoria_fk".
+    categoria_id = serializers.IntegerField(source="subcategoria_fk.categoria_fk_id")
+    categoria = serializers.CharField(source="subcategoria_fk.categoria_fk.categoria")
+    subcategoria_id = serializers.IntegerField(source="subcategoria_fk_id")
+    subcategoria = serializers.CharField(source="subcategoria_fk.subcategoria")
 
     class Meta:
         model = ProdutosNotasFiscais
@@ -260,7 +291,31 @@ class ProdutoSalvoSerializer(serializers.ModelSerializer):
             "valor_total",
             "categoria_id",
             "categoria",
+            "subcategoria_id",
+            "subcategoria",
         )
+
+
+class ItemPeriodoSerializer(ProdutoSalvoSerializer):
+    """Item de GET /api/itens/: o produto com os dados da nota dele, achatado.
+
+    O frontend monta os gráficos de Finanças a partir destes itens.
+    """
+    chave_acesso = serializers.CharField(source="nota_fk.chave_acesso")
+    data_compra = serializers.DateField(source="nota_fk.data_compra")
+    cnpj = serializers.CharField(source="nota_fk.cnpj")
+    nome_estabelecimento = serializers.CharField(source="nota_fk.nome_estabelecimento")
+    metodo_pag = serializers.CharField(source="nota_fk.metodo_pag")
+
+    class Meta(ProdutoSalvoSerializer.Meta):
+        fields = (
+            "id",
+            "chave_acesso",
+            "data_compra",
+            "cnpj",
+            "nome_estabelecimento",
+            "metodo_pag",
+        ) + ProdutoSalvoSerializer.Meta.fields[1:]
 
 
 # Serializers da listagem de notas e do dashboard.

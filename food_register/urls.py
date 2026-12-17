@@ -5,6 +5,7 @@ from .views import (
     ConfirmarNotaView,
     DashboardView,
     ExtrairProdutosView,
+    ItensPeriodoView,
     NotaDetailView,
     NotasListView,
 )
@@ -22,5 +23,6 @@ urlpatterns = [
         NotaDetailView.as_view(),
         name="nota-detalhe",
     ),
+    path("itens/", ItensPeriodoView.as_view(), name="itens"),
     path("dashboard/", DashboardView.as_view(), name="dashboard"),
 ]

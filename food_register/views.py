@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Sum
+from django.db.models import Count, Prefetch, Sum
 from django.db.models.functions import ExtractMonth, ExtractYear
 from django.shortcuts import render
 from rest_framework import status
@@ -10,11 +10,12 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Categorias, NotasFiscais, ProdutosNotasFiscais
+from .models import Categorias, NotasFiscais, ProdutosNotasFiscais, Subcategorias
 from .serializers import (
     CategoriaSerializer,
     ClassificarRequestSerializer,
     ConfirmarNotaSerializer,
+    ItemPeriodoSerializer,
     NotaBaseSerializer,
     NotaDetalheSerializer,
     NotaListaSerializer,
@@ -105,18 +106,23 @@ class ClassificarProdutosView(APIView):
 
 
 class CategoriasView(ListAPIView):
-    """GET /api/categorias/ — lista as categorias cadastradas."""
+    """GET /api/categorias/ — categorias com as subcategorias de cada uma.
+
+    Na ordem de cadastro (a mesma do frontend), com "Outros" por último.
+    """
     permission_classes = [IsAuthenticated]
     serializer_class = CategoriaSerializer
-    queryset = Categorias.objects.all().order_by("categoria")
+    queryset = Categorias.objects.order_by("id").prefetch_related(
+        Prefetch("subcategorias", queryset=Subcategorias.objects.order_by("id"))
+    )
 
 
 class ConfirmarNotaView(APIView):
     """POST /api/notas/confirmar/  (nota revisada + categorias escolhidas)
 
     201: nota e produtos gravados
-    400: payload inválido, total incoerente, item sem nome ou categoria, ou
-         categoria inexistente
+    400: payload inválido, total incoerente, item sem nome ou subcategoria,
+         subcategoria inexistente ou que não pertence ao ``categoria_id``
     409: chave de acesso já cadastrada
 
     Todos os itens da nota são persistidos. ``nota.valor_total`` é líquido:
@@ -154,7 +160,7 @@ class ConfirmarNotaView(APIView):
                         valor_total=produto["valor_total"],
                         nome=produto["nome"],
                         marca=(produto.get("marca") or "nao_identificada"),
-                        categoria_fk_id=produto["categoria_id"],
+                        subcategoria_fk_id=produto["subcategoria_id"],
                     )
                     for produto in produtos
                 ])
@@ -166,7 +172,7 @@ class ConfirmarNotaView(APIView):
 
         produtos_salvos = ProdutosNotasFiscais.objects.filter(
             nota_fk=nota
-        ).select_related("categoria_fk")
+        ).select_related("subcategoria_fk__categoria_fk")
         return Response(
             {
                 "nota": NotaBaseSerializer(nota).data,
@@ -212,6 +218,36 @@ class NotasListView(ListAPIView):
         return queryset
 
 
+class ItensPeriodoView(ListAPIView):
+    """GET /api/itens/ — itens das notas do usuário, com os dados da nota.
+
+    Aceita ``?inicio=YYYY-MM-DD`` e ``?fim=YYYY-MM-DD`` (pela data da compra).
+    Cada item traz data, estabelecimento, pagamento, valores, categoria e
+    subcategoria: é a base dos gráficos de Finanças do frontend. Os valores são
+    os dos produtos (brutos); o desconto fica na nota.
+    """
+    permission_classes = [IsAuthenticated]
+    serializer_class = ItemPeriodoSerializer
+
+    def get_queryset(self):
+        parametros = PeriodoQuerySerializer(data=self.request.query_params)
+        parametros.is_valid(raise_exception=True)
+
+        queryset = (
+            ProdutosNotasFiscais.objects.filter(nota_fk__fk_usuario=self.request.user)
+            .select_related("nota_fk", "subcategoria_fk__categoria_fk")
+            .order_by("-nota_fk__data_compra", "nota_fk_id", "id")
+        )
+
+        inicio = parametros.validated_data.get("inicio")
+        fim = parametros.validated_data.get("fim")
+        if inicio:
+            queryset = queryset.filter(nota_fk__data_compra__gte=inicio)
+        if fim:
+            queryset = queryset.filter(nota_fk__data_compra__lte=fim)
+        return queryset
+
+
 class NotaDetailView(RetrieveDestroyAPIView):
     """GET /api/notas/<chave_acesso>/ — detalhe de uma nota do usuário.
 
@@ -225,7 +261,7 @@ class NotaDetailView(RetrieveDestroyAPIView):
     def get_queryset(self):
         return (
             NotasFiscais.objects.filter(fk_usuario=self.request.user)
-            .prefetch_related("produtosnotasfiscais_set__categoria_fk")
+            .prefetch_related("produtosnotasfiscais_set__subcategoria_fk__categoria_fk")
         )
 
 
@@ -240,7 +276,8 @@ class DashboardView(APIView):
       aplicado) = ``total_produtos`` − ``total_descontos``. ``total_cupons`` é o
       mesmo valor.
     - ``por_categoria``: soma dos produtos (bruto): o desconto é do cupom
-      inteiro e não é rateado entre as categorias.
+      inteiro e não é rateado entre as categorias. Cada categoria traz as
+      ``subcategorias`` dela com gasto no período, também da maior para a menor.
     - ``por_mes``: por nota, com o desconto aplicado (``total``), mais ``bruto``
       e ``desconto``.
     """
@@ -269,16 +306,39 @@ class DashboardView(APIView):
         total_liquido = totais_notas["liquido"] or Decimal("0")
         total_descontos = totais_notas["descontos"] or Decimal("0")
 
-        por_categoria = (
+        por_subcategoria = (
             produtos.values(
-                "categoria_fk_id", "categoria_fk__categoria"
+                "subcategoria_fk_id",
+                "subcategoria_fk__subcategoria",
+                "subcategoria_fk__categoria_fk_id",
+                "subcategoria_fk__categoria_fk__categoria",
             )
             .annotate(
                 total=Sum("valor_total"),
                 quantidade=Count("id"),
             )
-            .order_by("-total")
+            .order_by("-total", "subcategoria_fk_id")
         )
+        por_categoria: dict[int, dict] = {}
+        for item in por_subcategoria:
+            categoria = por_categoria.setdefault(
+                item["subcategoria_fk__categoria_fk_id"],
+                {
+                    "categoria_id": item["subcategoria_fk__categoria_fk_id"],
+                    "categoria": item["subcategoria_fk__categoria_fk__categoria"],
+                    "total": Decimal("0"),
+                    "quantidade": 0,
+                    "subcategorias": [],
+                },
+            )
+            categoria["total"] += item["total"]
+            categoria["quantidade"] += item["quantidade"]
+            categoria["subcategorias"].append({
+                "subcategoria_id": item["subcategoria_fk_id"],
+                "subcategoria": item["subcategoria_fk__subcategoria"],
+                "total": f"{item['total']:.2f}",
+                "quantidade": item["quantidade"],
+            })
         por_mes = (
             notas.annotate(
                 ano=ExtractYear("data_compra"),
@@ -301,13 +361,11 @@ class DashboardView(APIView):
             "qtd_notas": notas.count(),
             "qtd_produtos": produtos.count(),
             "por_categoria": [
-                {
-                    "categoria_id": item["categoria_fk_id"],
-                    "categoria": item["categoria_fk__categoria"],
-                    "total": f"{item['total']:.2f}",
-                    "quantidade": item["quantidade"],
-                }
-                for item in por_categoria
+                {**item, "total": f"{item['total']:.2f}"}
+                for item in sorted(
+                    por_categoria.values(),
+                    key=lambda c: (-c["total"], c["categoria_id"]),
+                )
             ],
             "por_mes": [
                 {
