@@ -30,7 +30,9 @@ SECRET_KEY = 'django-insecure-n8kvs%c@5$fpb!64yej4v+4_oad3r12!s=#c=v-#wbmjtzq$0l
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+# Em dev, para o app no celular acessar pelo IP da rede, use por exemplo:
+# ALLOWED_HOSTS=localhost,127.0.0.1,192.168.0.10
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()]
 
 
 # Application definition
@@ -52,6 +54,7 @@ INSTALLED_APPS = [
 
     #Apps
     'food_register',
+    'chatbot',
     'scrapping_module',
 ]
 
@@ -150,7 +153,11 @@ MAILERS = {
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
-    )
+    ),
+    # Limite por usuário do chatbot (protege a cota gratuita do Gemini).
+    'DEFAULT_THROTTLE_RATES': {
+        'chat': os.environ.get("CHAT_RATE", "20/min"),
+    },
 }
 
 SIMPLE_JWT = {
@@ -199,3 +206,11 @@ MODELO_CLASSIFICADOR = os.environ.get(
 )
 CLASSIFICADOR_TIMEOUT = float(os.environ.get("CLASSIFICADOR_TIMEOUT", "30"))
 CLASSIFICADOR_MAX_ITENS = int(os.environ.get("CLASSIFICADOR_MAX_ITENS", "100"))
+
+# Chatbot (RAG sobre SQL): a chave gratuita do Gemini fica em GOOGLE_API_KEY no .env
+# (https://aistudio.google.com/apikey). O modelo vem de LLM_MODEL, acima.
+CHAT_TIMEZONE = os.environ.get("CHAT_TIMEZONE", "America/Sao_Paulo")  # define "hoje"
+CHAT_MAX_LINHAS = int(os.environ.get("CHAT_MAX_LINHAS", "50"))        # linhas por consulta
+CHAT_SQL_TIMEOUT_MS = int(os.environ.get("CHAT_SQL_TIMEOUT_MS", "5000"))
+CHAT_LLM_TIMEOUT = float(os.environ.get("CHAT_LLM_TIMEOUT", "25"))    # s por chamada ao Gemini
+CHAT_MAX_TENTATIVAS = int(os.environ.get("CHAT_MAX_TENTATIVAS", "2")) # replanejamentos se o SQL falhar

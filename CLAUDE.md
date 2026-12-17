@@ -37,6 +37,7 @@ uv run python manage.py test
   - `urls.py`: `POST /api/produtos/extrair/`, `GET /api/categorias/`, `POST /api/notas/confirmar/`, `GET /api/notas/`, `GET /api/notas/<chave_acesso>/`, `DELETE /api/notas/<chave_acesso>/`, `GET /api/itens/` e `GET /api/dashboard/` (incluídos em `api/` no `urls.py` raiz)
   - `services/`: extração via LLM com cache do histórico (`extracao.py`, `prompts.py`, `schemas.py`); `classificacao.py` (SLM local) está desligado, sem rota, e fica só no repositório. O tamanho do lote da extração é `TAMANHO_LOTE` em `extracao.py`.
   - `tests/`: testes de extração (LLM mockada), classificação (SLM, pulados), confirmação, listagem/dashboard, categorias e models
+- `chatbot/`: chatbot RAG sobre SQL (ver seção "Chatbot")
 - `request_tests.py`: script manual com `requests` para testar os endpoints de auth
 
 ## Autenticação (rotas atuais)
@@ -69,6 +70,18 @@ uv run python manage.py test
 - `GET /api/dashboard/?inicio=&fim=`: `total_produtos`, `total_descontos`, `total_liquido` (= `total_cupons`), `qtd_notas`, `qtd_produtos`, `por_categoria` e `por_mes`.
 - `total_produtos` é a soma dos produtos persistidos (bruto, antes do desconto); `total_descontos` é a soma dos descontos; `total_liquido` (e `total_cupons`) é a soma dos `valor_total` das notas, já com o desconto. `por_categoria` soma os produtos (bruto): o desconto é do cupom inteiro e não é rateado. Cada categoria traz `categoria_id`, `categoria`, `total`, `quantidade` e `subcategorias` (`subcategoria_id`, `subcategoria`, `total`, `quantidade`), tudo da maior para a menor. `por_mes` vem das notas, com o desconto aplicado (`total`), mais `bruto` e `desconto`.
 - Todas as consultas filtram por `fk_usuario=request.user`.
+
+## Chatbot (RAG sobre SQL) — app `chatbot`
+- `POST /api/chat/` (JWT): `{"pergunta", "historico": [{"role": "user|assistant", "text"}]}` → `{"resposta", "tipo"}` (com `DEBUG=True` também `consultas`, o SQL executado). `POST /api/chat/titulo/` → `{"titulo"}`. Limite de uso por usuário: `CHAT_RATE` (padrão `20/min`).
+- Erros do LLM voltam como `{"erro": codigo, "detalhe"}`: `sem_chave` (503), `cota` (429), `tempo` (504), `falha` (502). São os códigos que `motivoLocal()` dos frontends traduz.
+- **Pipeline** (`chatbot/services/pipeline.py`): filtro de escopo sem LLM (`escopo.py`) → contexto do usuário (período, mercados, categorias e subcategorias; `esquema.py`) → **planejador** (Gemini, saída estruturada `PlanoChat`, até 4 SQLs) → guarda + execução → se o SQL falhar, o erro volta ao planejador (até `CHAT_MAX_TENTATIVAS`) → **redator** (Gemini) escreve a resposta só com as linhas recuperadas, no formato de marcação do chat (`###`, `-`, `>`, `**`, `^^▲^^`).
+- **O LLM não consulta as tabelas reais.** Ele escreve SQL sobre tabelas virtuais com os nomes do diagrama (`notas_fiscais`, `produtos_nota_fiscal`, `categorias`, `subcategorias`), que são CTEs montadas em `esquema.prefixo_escopo()` já filtradas por `fk_usuario`. O isolamento entre usuários não depende do modelo.
+- O esquema se adapta aos models (`esquema.py`): hoje o produto liga à categoria por `subcategoria_fk` → `subcategorias.categoria_fk`. Sem o model `Subcategorias`, a tabela some do prompt e do escopo; colunas ausentes são omitidas sozinhas. Se mudar `models.py`, rode os testes de `chatbot/tests/test_esquema.py`.
+- **Segurança do SQL** (`guarda_sql.py`, `executor.py`): o SQL é interpretado com sqlglot, só passa `SELECT` (sem DML/DDL, `INTO`, `FOR UPDATE`, várias instruções), só as tabelas virtuais (ou CTEs do próprio SQL), sem `esquema.tabela` e só com funções conhecidas (`pg_*`, `set_config`, `dblink` etc. caem). O que roda é o SQL **regenerado da árvore**, nunca o texto do modelo. Execução em `transaction_read_only`, com `statement_timeout` (`CHAT_SQL_TIMEOUT_MS`) e no máximo `CHAT_MAX_LINHAS` linhas.
+- Texto de notas fiscais (nomes de produtos) é dado não confiável: os prompts mandam ignorar instruções vindas dos resultados.
+- Configuração: chave gratuita do Gemini em `GOOGLE_API_KEY` (`.env`, veja `.env.example`); modelo em `LLM_MODEL`; `CHAT_TIMEZONE` define o "hoje" (padrão `America/Sao_Paulo`). Para o app no celular acessar a API pelo IP da rede, liste o IP em `ALLOWED_HOSTS` (env, separado por vírgula).
+- Regras de negócio no prompt (`esquema.descricao_esquema()`): total/mercado/mês usam `notas_fiscais.valor_total` (líquido); categoria/subcategoria/produto usam `produtos_nota_fiscal.valor_total` (bruto, desconto não rateado).
+- Testes (`chatbot/tests/`): guarda de SQL, executor (isolamento, limite, timeout, somente leitura; exigem Postgres), esquema, pipeline e API com o LLM mockado, e um fluxo real (nota gravada por `/api/notas/confirmar/` e consultada pelo chat).
 
 ## Convenções
 - Nomes de models, campos, variáveis e mensagens em **português** (`NotasFiscais`, `valor_total`, `fk_usuario`, `nota_fk`).
